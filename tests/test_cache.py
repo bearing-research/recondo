@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import logging
 import os
@@ -268,12 +269,13 @@ def test_an_entry_over_the_cap_is_not_stored(tmp_path: Path, key, caplog):
     written = []
 
     def endless(file):
-        while True:
+        while sum(written) < 2**22:
             file.write(b"x" * 10_000)
             written.append(10_000)
 
     cache.put_stream(key("large"), endless)
-    assert sum(written) <= cap, "it was stopped, not written and then refused"
+    # What Python buffers has not reached the disk.
+    assert sum(written) <= cap + io.DEFAULT_BUFFER_SIZE, "it was stopped, not refused at the end"
     cache.put_bytes(key("fits"), large[:-1])
     assert cache.contains(key("fits"))
 
