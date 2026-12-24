@@ -80,12 +80,25 @@ class EvictionReport:
     size_bytes: int
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One entry, as :meth:`Cache.entries` lists it."""
+
+    # Its name without the extension is the key's hex.
+    path: Path
+    size_bytes: int
+    created_at: float
+    # As they were put; none if the sidecar is missing or damaged.
+    attrs: layout.Attrs
+
+
 @dataclass
-class _Entry:
+class _Found:
     path: Path
     tenant: str
     mtime: float
-    # The disk its file and its sidecar take.
+    # The entry's own bytes, and the disk its file and its sidecar take.
+    length: int
     size: int
     pinned: bool
 
@@ -142,6 +155,9 @@ class Cache:
     watermark for a root in memory. Each process looks at what the others put once for
     every tenth of the cap it puts itself, so each can pass the cap by that much too.
 
+    *on_evict* is given the report of each eviction here that removed something, in the
+    thread whose put or :meth:`evict` it was, which gets what it raises.
+
     Nothing is fsynced. The first open after the machine went down drops what was put in
     the last minute before that.
     """
@@ -154,6 +170,7 @@ class Cache:
         watermark: float = 0.8,
         grace_seconds: float = 10,
         mode: int = 0o700,
+        on_evict: Callable[[EvictionReport], object] | None = None,
     ):
         if max_bytes < 2 * _BLOCK:
             raise ValueError(f"max_bytes must be at least {2 * _BLOCK}, one entry's room")
@@ -165,6 +182,7 @@ class Cache:
         # Of an entry, beside its sidecar.
         self._largest = max_bytes // _BLOCK * _BLOCK - _BLOCK
         self._grace = grace_seconds
+        self._on_evict = on_evict
         self._version = self.root / layout.VERSION_DIR
 
         self._counts: dict[str, dict[str, int]] = {}
@@ -449,7 +467,13 @@ class Cache:
         """Remove the entries written first until at most *to_bytes* are used, by default
         what the watermark leaves. Pinned and just-written entries stay."""
         with self._evicting:
-            return self._evict(self._target if to_bytes is None else to_bytes)
+            report = self._evict(self._target if to_bytes is None else to_bytes)
+        self._report(report)
+        return report
+
+    def _report(self, report: EvictionReport) -> None:
+        if report.evicted and self._on_evict is not None:
+            self._on_evict(report)
 
     def clear(self) -> None:
         """Remove every entry, pinned ones too."""
@@ -477,6 +501,7 @@ class Cache:
                 self._next_walk = time.monotonic() + max(self._grace, 1)
         finally:
             self._evicting.release()
+        self._report(report)
 
     @property
     def _target(self) -> int:
@@ -485,7 +510,7 @@ class Cache:
     def _evict(self, target: int, *, over: int = 0, full: bool = False) -> EvictionReport:
         now = time.time()
 
-        def last_used(entry: _Entry) -> float:
+        def last_used(entry: _Found) -> float:
             # Of an entry from a clock that was ahead nothing is known: it goes first.
             return 0.0 if entry.mtime > now + _CLOCK_SLACK_SECONDS else entry.mtime
 
@@ -509,7 +534,19 @@ class Cache:
         self._end_walk(size)
         return EvictionReport(evicted, freed, size)
 
-    def _begin_walk(self) -> Generator[_Entry]:
+    def entries(self) -> Generator[Entry]:
+        """Every entry in the root, of every tenant and process, in no order. It reads each
+        sidecar, so it is for people and reports; one evicted meanwhile may be listed."""
+        for found in self._walk():
+            sidecar = _sidecar(found.path)
+            yield Entry(
+                path=found.path,
+                size_bytes=found.length,
+                created_at=found.mtime if sidecar is None else sidecar.created_at,
+                attrs={} if sidecar is None else sidecar.attrs,
+            )
+
+    def _begin_walk(self) -> Generator[_Found]:
         with self._lock:
             self._put_since_walk = 0
         return self._walk()
@@ -519,7 +556,7 @@ class Cache:
             # A put the walk also saw counts twice until the next one: early, never late.
             self._size = size + self._put_since_walk
 
-    def _walk(self) -> Generator[_Entry]:
+    def _walk(self) -> Generator[_Found]:
         """Every entry, removing on the way what dead writers left."""
         now = time.time()
         for tenant in _subdirectories(self._version, _TENANT):
@@ -527,7 +564,7 @@ class Cache:
                 for shard in _subdirectories(outer, _SHARD):
                     yield from self._walk_shard(shard, tenant.name, now)
 
-    def _walk_shard(self, shard: Path, tenant: str, now: float) -> Generator[_Entry]:
+    def _walk_shard(self, shard: Path, tenant: str, now: float) -> Generator[_Found]:
         files: dict[str, os.stat_result] = {}
         try:
             with os.scandir(shard) as listing:
@@ -542,10 +579,11 @@ class Cache:
             stem, _, suffix = name.partition(".")
             if suffix in layout.KINDS:
                 sidecar = files.get(stem + layout.SIDECAR_SUFFIX)
-                yield _Entry(
+                yield _Found(
                     path=shard / name,
                     tenant=tenant,
                     mtime=info.st_mtime,
+                    length=info.st_size,
                     size=_disk(info.st_size) + (_disk(sidecar.st_size) if sidecar else 0),
                     pinned=stem + layout.PIN_SUFFIX in files,
                 )
@@ -579,8 +617,8 @@ class Cache:
         if last is not None:
             newest = 0.0
             ahead = time.time() + _CLOCK_SLACK_SECONDS
-            dropped: list[_Entry] = []
-            last_minute: list[tuple[float, _Entry]] = []
+            dropped: list[_Found] = []
+            last_minute: list[tuple[float, _Found]] = []
             for entry in sorted(self._walk(), key=lambda e: e.mtime, reverse=True):
                 # No entry was put after its mtime, so the rest were all put earlier still.
                 if entry.mtime < newest - _UNFLUSHED_SECONDS:
@@ -714,8 +752,8 @@ def _read_whole(path: Path, kind: str) -> bytes | None:
     return data if whole else None
 
 
-def _sidecar(path: Path) -> tuple[int, float] | None:
-    """The size and time in the sidecar of the entry at *path*, if there is a whole one."""
+def _sidecar(path: Path) -> layout.Sidecar | None:
+    """The sidecar of the entry at *path*, if there is a whole one."""
     try:
         data = _with_suffix(_stem_of(path), layout.SIDECAR_SUFFIX).read_bytes()
     except OSError:
@@ -726,13 +764,13 @@ def _sidecar(path: Path) -> tuple[int, float] | None:
 def _sidecar_agrees(path: Path, size: int) -> bool:
     """Whether the entry has the size it was put with, which its sidecar, if any, holds."""
     sidecar = _sidecar(path)
-    return sidecar is None or sidecar[0] == size
+    return sidecar is None or sidecar.size_bytes == size
 
 
-def _created_at(entry: _Entry) -> float:
+def _created_at(entry: _Found) -> float:
     """When *entry* was put. Its mtime can only be later: a reader may move it on a hit."""
     sidecar = _sidecar(entry.path)
-    return entry.mtime if sidecar is None else min(sidecar[1], entry.mtime)
+    return entry.mtime if sidecar is None else min(sidecar.created_at, entry.mtime)
 
 
 def _set_mode(path: Path, mode: int) -> None:
