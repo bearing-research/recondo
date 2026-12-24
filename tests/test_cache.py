@@ -110,7 +110,7 @@ def test_a_partial_stream_is_refused(cache: Cache, key, tmp_path: Path):
     with pytest.raises(ValueError, match="kind is one of"):
         cache.put_bytes(key("a"), b"x", kind="../x")
     with pytest.raises(TypeError):
-        cache.put_bytes(key("a"), b"x", attrs={"when": object()})
+        cache.put_bytes(key("a"), b"x", attrs={"when": object()})  # ty: ignore[invalid-argument-type]
     assert files(cache) == set()
 
 
@@ -461,6 +461,36 @@ def test_a_forked_child_does_not_wait_for_its_parents_threads(cache: Cache, key)
     release.set()
     thread.join()
     assert status == 0
+
+
+def test_a_failure_is_its_own_threads_and_the_next_one_tries(cache: Cache, key):
+    computing, release = threading.Event(), threading.Event()
+    results: list[bytes] = []
+
+    def fail() -> bytes:
+        computing.set()
+        assert release.wait(30)
+        raise KeyError("the lake")
+
+    def lead() -> None:
+        with pytest.raises(KeyError, match="the lake"):
+            cache.get_or_compute(key("a"), fail)
+
+    def wait() -> None:
+        results.append(cache.get_or_compute(key("a"), lambda: b"hello"))
+
+    threads = [threading.Thread(target=lead)]
+    threads[0].start()
+    assert computing.wait(30)
+    threads += [threading.Thread(target=wait) for _ in range(4)]
+    for thread in threads[1:]:
+        thread.start()
+    while cache.stats().misses < 5:
+        time.sleep(0.001)
+    release.set()
+    for thread in threads:
+        thread.join()
+    assert results == [b"hello"] * 4
 
 
 def test_a_failed_computation_is_not_remembered(cache: Cache, key):

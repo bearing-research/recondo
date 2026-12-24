@@ -10,7 +10,7 @@ import pytest
 from arro3.io import read_ipc_stream
 
 import recondo.arrow
-from recondo import Cache, layout
+from recondo import Cache, Key, layout
 from recondo.arrow import encode_arro3, encode_pyarrow, get_arrow, get_table, put_arrow
 
 ENCODERS = [encode_arro3, encode_pyarrow]
@@ -29,6 +29,12 @@ TABLES = {
 }
 
 
+def table_of(cache: Cache, key: Key) -> pa.Table:
+    table = get_table(cache, key)
+    assert isinstance(table, pa.Table)
+    return table
+
+
 def arro3_alone(monkeypatch) -> None:
     monkeypatch.setattr(recondo.arrow, "_HAS_PYARROW", False)
 
@@ -37,7 +43,7 @@ def arro3_alone(monkeypatch) -> None:
 @pytest.mark.parametrize("table", TABLES.values(), ids=TABLES.keys())
 def test_either_library_reads_what_either_wrote(cache, key, monkeypatch, encoder, table):
     put_arrow(cache, key("a"), table, encoder=encoder)
-    assert get_table(cache, key("a")).equals(table, check_metadata=True)
+    assert table_of(cache, key("a")).equals(table, check_metadata=True)
     arro3_alone(monkeypatch)
     copy = get_table(cache, key("a"))
     assert type(copy).__module__.startswith("arro3")
@@ -57,7 +63,7 @@ def test_either_library_reads_what_either_wrote(cache, key, monkeypatch, encoder
 def test_an_ordered_dictionary_stays_ordered(cache: Cache, key, column):
     table = pa.table({"x": column})
     put_arrow(cache, key("a"), table)
-    assert get_table(cache, key("a")).schema.equals(table.schema)
+    assert table_of(cache, key("a")).schema.equals(table.schema)
 
 
 def test_the_default_encoder_aligns_to_64_bytes(cache: Cache, key):
@@ -91,7 +97,7 @@ def test_a_reader_maps_the_file(cache: Cache, key):
     before = pa.total_allocated_bytes()
     tracemalloc.start()
     try:
-        table = get_table(cache, key("a"))
+        table = table_of(cache, key("a"))
         assert tracemalloc.get_traced_memory()[1] < 2**20
     finally:
         tracemalloc.stop()
@@ -101,7 +107,7 @@ def test_a_reader_maps_the_file(cache: Cache, key):
 
 def test_a_mapped_table_outlives_its_entry(cache: Cache, key):
     put_arrow(cache, key("a"), pa.table({"x": range(100_000)}))
-    table = get_table(cache, key("a"))
+    table = table_of(cache, key("a"))
     assert cache.delete(key("a"))
     assert not cache.contains(key("a"))
     assert table["x"].to_pylist() == list(range(100_000))
@@ -121,7 +127,9 @@ def test_a_reader_is_stored_batch_by_batch(cache: Cache, key):
     schema = pa.schema({"x": pa.int64()})
     batches = [pa.record_batch({"x": [i] * 10}, schema=schema) for i in range(3)]
     put_arrow(cache, key("a"), pa.RecordBatchReader.from_batches(schema, iter(batches)))
-    assert list(get_arrow(cache, key("a"))) == batches
+    reader = get_arrow(cache, key("a"))
+    assert isinstance(reader, pa.RecordBatchReader)
+    assert list(reader) == batches
 
 
 @pytest.mark.parametrize("encoder", ENCODERS)
@@ -132,6 +140,7 @@ def test_a_source_that_fails_midway_raises_and_stores_nothing(cache: Cache, key,
         yield pa.record_batch({"x": [1]}, schema=schema)
         raise OSError("the lake went away")
 
+    # arro3 raises a plain Exception, its own of the source's.
     with pytest.raises(Exception, match="the lake went away"):
         put_arrow(
             cache,
@@ -153,7 +162,7 @@ def test_a_full_disk_is_a_miss(cache: Cache, key, monkeypatch, caplog, encoder):
 
 def test_what_is_not_a_table_is_refused(cache: Cache, key):
     with pytest.raises(TypeError, match="__arrow_c_stream__"):
-        put_arrow(cache, key("a"), [1, 2, 3])
+        put_arrow(cache, key("a"), [1, 2, 3])  # ty: ignore[invalid-argument-type]
 
 
 def test_an_encoder_that_writes_no_stream_is_refused(cache: Cache, key):
@@ -167,7 +176,7 @@ def test_other_libraries_tables_are_stored(cache: Cache, key):
     path = cache.get_path(key("a"))
     assert path is not None
     put_arrow(cache, key("b"), read_ipc_stream(path).read_all())
-    assert get_table(cache, key("b")).equals(TABLES["plain"])
+    assert table_of(cache, key("b")).equals(TABLES["plain"])
     assert path.suffix == f".{layout.ARROW}"
 
 

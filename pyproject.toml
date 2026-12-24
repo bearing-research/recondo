@@ -65,4 +65,8 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
+# And no Any, no catch-all except, no test that expects just an Exception.
+select = ["E", "F", "I", "UP", "ANN401", "B017", "BLE001", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Name the type; a Protocol does for what several libraries provide."

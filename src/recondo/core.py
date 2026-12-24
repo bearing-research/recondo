@@ -19,12 +19,12 @@ import stat
 import threading
 import time
 import weakref
-from collections.abc import Callable, Generator
-from concurrent.futures import Future
+from collections.abc import Buffer, Callable, Generator
+from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Protocol
+from typing import BinaryIO, Protocol
 
 from recondo import layout
 from recondo.boot import current_boot_id
@@ -116,7 +116,7 @@ class _File(io.FileIO):
         self._left = limit
         self.error: OSError | None = None
 
-    def write(self, data: Any) -> int:
+    def write(self, data: Buffer) -> int:
         try:
             self._left -= memoryview(data).nbytes
             if self._left < 0:
@@ -225,39 +225,39 @@ class Cache:
         compute: Callable[[], bytes],
         *,
         kind: str = layout.BYTES,
-        attrs: dict[str, Any] | None = None,
+        attrs: layout.Attrs | None = None,
     ) -> bytes:
         """The entry, or what *compute* returns, stored.
 
-        Threads that miss on one key together run *compute* once and share its result or
-        its error; two processes may each run it. *compute* must not ask for its own key.
+        Threads that miss on one key together run *compute* once and share its result. If it
+        fails, the thread that ran it raises, and another of them tries. Two processes may
+        each run it. *compute* must not ask for its own key.
         """
         data = self.get_bytes(key)
-        if data is not None:
-            return data
         stem = self._stem(key)
-        with self._lock:
-            flight = self._flights.get(stem)
-            leading = flight is None
-            if flight is None:
-                flight = self._flights[stem] = Future()
-        if not leading:
-            return flight.result()
-        try:
-            # Another thread may have stored it between the miss and here.
-            data = self._read(key)
-            if data is None:
-                data = compute()
-                self.put_bytes(key, data, kind=kind, attrs=attrs)
-        except BaseException as exc:
-            flight.set_exception(exc)
-            raise
-        else:
-            flight.set_result(data)
-            return data
-        finally:
+        while data is None:
             with self._lock:
-                del self._flights[stem]
+                flight = self._flights.get(stem)
+                leading = flight is None
+                if flight is None:
+                    flight = self._flights[stem] = Future()
+            if not leading:
+                try:
+                    return flight.result()
+                except CancelledError:
+                    continue  # the thread that ran it failed
+            try:
+                # Another thread may have stored it between the miss and here.
+                data = self._read(key)
+                if data is None:
+                    data = compute()
+                    self.put_bytes(key, data, kind=kind, attrs=attrs)
+                flight.set_result(data)
+            finally:
+                with self._lock:
+                    del self._flights[stem]
+                flight.cancel()  # does nothing to one that has its result
+        return data
 
     # Writing
 
@@ -267,7 +267,7 @@ class Cache:
         data: bytes | memoryview,
         *,
         kind: str = layout.BYTES,
-        attrs: dict[str, Any] | None = None,
+        attrs: layout.Attrs | None = None,
     ) -> None:
         """Store *data*. An entry already there is kept: its bytes are these.
 
@@ -286,7 +286,7 @@ class Cache:
         write: Callable[[BinaryIO], object],
         *,
         kind: str = layout.BYTES,
-        attrs: dict[str, Any] | None = None,
+        attrs: layout.Attrs | None = None,
     ) -> None:
         """:meth:`put_bytes` of what *write* writes to the binary file it is given, so an
         entry need not fit in memory. *write* is not called when the entry is already there,
@@ -298,11 +298,10 @@ class Cache:
             try:
                 with io.BufferedWriter(raw) as file:
                     write(file)
-            except Exception:
-                if raw.error is None:
-                    raise
-            if raw.error is not None:
-                raise _WriteFailed(raw.error)
+            finally:
+                # In place of whatever the encoder made of it.
+                if raw.error is not None:
+                    raise _WriteFailed(raw.error)
 
         self._put(key, fill, kind, attrs)
 
@@ -312,7 +311,7 @@ class Cache:
         src: str | os.PathLike[str],
         *,
         kind: str = layout.BYTES,
-        attrs: dict[str, Any] | None = None,
+        attrs: layout.Attrs | None = None,
     ) -> None:
         """:meth:`put_bytes` of the file *src*, which is handed over: renamed into place
         when it is on the root's filesystem, copied and removed when not. It is left where
@@ -355,7 +354,7 @@ class Cache:
         key: Key,
         fill: Callable[[Path], None],
         kind: str,
-        attrs: dict[str, Any] | None,
+        attrs: layout.Attrs | None,
         undo: Callable[[Path], None] | None = None,
     ) -> bool:
         """Whether the entry is there now."""

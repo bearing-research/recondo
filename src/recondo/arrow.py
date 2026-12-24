@@ -14,13 +14,25 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from importlib.util import find_spec
-from typing import Any
+from typing import TYPE_CHECKING, BinaryIO, Protocol, runtime_checkable
 
 from recondo.core import Cache, Key
-from recondo.layout import ARROW
+from recondo.layout import ARROW, Attrs
+
+if TYPE_CHECKING:
+    import arro3.core
+    import pyarrow as pa
+
+
+@runtime_checkable
+class ArrowStream(Protocol):
+    """A table of any library that speaks Arrow's PyCapsule interface."""
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+
 
 # Writes a table, uncompressed, as one IPC stream to a binary file.
-type Encoder = Callable[[Any, Any], None]
+type Encoder = Callable[[ArrowStream, BinaryIO], object]
 
 _HAS_ARRO3 = find_spec("arro3") is not None and find_spec("arro3.io") is not None
 _HAS_PYARROW = find_spec("pyarrow") is not None
@@ -29,14 +41,14 @@ if not (_HAS_ARRO3 or _HAS_PYARROW):
     raise ImportError("recondo.arrow needs recondo[arro3] or recondo[pyarrow]")
 
 
-def encode_arro3(data: Any, file: Any) -> None:
+def encode_arro3(data: ArrowStream, file: BinaryIO) -> None:
     from arro3.io import write_ipc_stream
 
     # Its default is LZ4, which no reader can map.
     write_ipc_stream(data, file, compression=None)
 
 
-def encode_pyarrow(data: Any, file: Any) -> None:
+def encode_pyarrow(data: ArrowStream, file: BinaryIO) -> None:
     import pyarrow as pa
     from pyarrow import ipc
 
@@ -47,7 +59,7 @@ def encode_pyarrow(data: Any, file: Any) -> None:
             writer.write_batch(batch)
 
 
-def encode(data: Any, file: Any) -> None:
+def encode(data: ArrowStream, file: BinaryIO) -> None:
     """The default: arro3 when it is installed, for its alignment, but for a schema with an
     ordered dictionary, which arro3 reads as unordered, pyarrow when that is."""
     if not _HAS_ARRO3:
@@ -64,7 +76,7 @@ def encode(data: Any, file: Any) -> None:
     encode_arro3(data, file)
 
 
-def _has_ordered_dictionary(kind: Any) -> bool:
+def _has_ordered_dictionary(kind: pa.DataType) -> bool:
     import pyarrow as pa
 
     if isinstance(kind, pa.BaseExtensionType):
@@ -77,9 +89,9 @@ def _has_ordered_dictionary(kind: Any) -> bool:
 def put_arrow(
     cache: Cache,
     key: Key,
-    data: Any,
+    data: ArrowStream,
     *,
-    attrs: dict[str, Any] | None = None,
+    attrs: Attrs | None = None,
     encoder: Encoder = encode,
 ) -> None:
     """Store *data* as :meth:`~recondo.Cache.put_stream` does, batch by batch.
@@ -88,12 +100,12 @@ def put_arrow(
     there. arro3 keeps no dictionary's *ordered* flag, on a write or a read, so with it
     alone an ordered categorical comes back unordered.
     """
-    if not hasattr(data, "__arrow_c_stream__"):
+    if not isinstance(data, ArrowStream):
         raise TypeError(f"{type(data).__name__} has no __arrow_c_stream__")
     cache.put_stream(key, lambda file: encoder(data, file), kind=ARROW, attrs=attrs)
 
 
-def get_arrow(cache: Cache, key: Key) -> Any:
+def get_arrow(cache: Cache, key: Key) -> pa.RecordBatchReader | arro3.core.RecordBatchReader | None:
     """A record batch reader over the entry, or ``None`` on a miss.
 
     With pyarrow it is a ``pyarrow.RecordBatchReader`` whose batches point into a memory map
@@ -116,7 +128,7 @@ def get_arrow(cache: Cache, key: Key) -> Any:
         return None  # evicted since
 
 
-def get_table(cache: Cache, key: Key) -> Any:
+def get_table(cache: Cache, key: Key) -> pa.Table | arro3.core.Table | None:
     """The whole entry as one table, of the library :func:`get_arrow` reads with."""
     reader = get_arrow(cache, key)
     return None if reader is None else reader.read_all()

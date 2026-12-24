@@ -10,8 +10,8 @@ import hashlib
 import json
 import math
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
 
 VERSION_DIR = "v1"
 BOOT_ID_FILE = "boot_id"
@@ -32,6 +32,9 @@ STREAM_TAIL = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 # At most a SHA-512's, so every name stays under a filesystem's 255 bytes.
 _HEX = re.compile(r"[0-9a-f]{32,128}")
 
+type Json = str | int | float | bool | None | Sequence[Json] | Mapping[str, Json]
+type Attrs = Mapping[str, Json]
+
 
 def tenant_prefix(tenant: str) -> str:
     return hashlib.sha256(tenant.encode()).hexdigest()[:8]
@@ -48,9 +51,7 @@ def entry_stem(tenant: str, key_hex: str) -> Path:
     return Path(VERSION_DIR, tenant_prefix(tenant), key_hex[:2], key_hex[2:4], key_hex)
 
 
-def encode_sidecar(
-    kind: str, size_bytes: int, created_at: float, attrs: dict[str, Any] | None
-) -> bytes:
+def encode_sidecar(kind: str, size_bytes: int, created_at: float, attrs: Attrs | None) -> bytes:
     """
     Raises:
         TypeError, ValueError: *attrs* is not JSON.
