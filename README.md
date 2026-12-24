@@ -75,8 +75,9 @@ every entry with the `attrs` it was put with; and `Cache(..., on_evict=report)` 
 - **It may forget anything.** Entries are evicted oldest first when the root passes
   `max_bytes`, or when the disk is full. The cap is a soft one: what was put in the last
   few seconds stays, and each process looks at the others' puts only once for every tenth
-  of the cap it puts itself. Nothing is fsynced: the first open after the machine went down drops what
-  was put in the minute before. Keep what you cannot recompute somewhere else.
+  of the cap it puts itself. Nothing is fsynced: the first open after the machine went down
+  drops what was put in the minute before. (Windows does not say that it went down, so there
+  each entry is flushed as it is put.) Keep what you cannot recompute somewhere else.
 - **Whoever can write to a root decides what its readers get.** A root is made private to
   its user, and `shared_memory_root` refuses one that somebody else made. `Cache` takes an
   existing directory as it is, so keep a root out of `/tmp`.

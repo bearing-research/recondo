@@ -142,17 +142,26 @@ def test_an_entry_that_cannot_be_opened_now_is_a_miss_and_is_kept(cache: Cache, 
     assert table.equals(get_table(cache, key("a")))
 
 
-def test_damage_between_the_ends_is_raised(cache: Cache, key):
+@pytest.mark.parametrize("message", ["schema", "batch"])
+def test_an_entry_that_does_not_parse_can_be_deleted_where_it_raised(cache: Cache, key, message):
     put_arrow(cache, key("a"), pa.table({"x": [1, 2, 3]}))
     path = cache.get_path(key("a"))
     assert path is not None
     data = bytearray(path.read_bytes())
-    message = data.index(layout.STREAM_HEAD, 4) + 8
-    data[message : message + 64] = bytes(64)
+    start = 8 if message == "schema" else data.index(layout.STREAM_HEAD, 4) + 8
+    data[start : start + 64] = bytes(64)
     path.write_bytes(data)
 
-    with pytest.raises((ValueError, OSError)):
+    try:
         get_table(cache, key("a"))
+    except (pa.ArrowException, OSError):
+        # The error is alive here, and must not hold the file: Windows would keep it.
+        if sys.platform == "linux":
+            assert str(path) not in Path("/proc/self/maps").read_text()
+        assert cache.delete(key("a"))
+    else:
+        pytest.fail("the damage was not raised")
+    assert not cache.contains(key("a"))
 
 
 def test_a_reader_is_stored_batch_by_batch(cache: Cache, key):

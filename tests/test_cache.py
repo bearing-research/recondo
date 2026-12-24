@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import io
 import json
-import logging
 import os
 import shutil
 import signal
@@ -577,7 +576,7 @@ def test_a_burst_over_the_cap_does_not_walk_for_every_put(tmp_path: Path, key, m
     cache = Cache(tmp_path / "root", max_bytes=20 * SMALL)
     walks = []
     walk = Cache._walk
-    monkeypatch.setattr(Cache, "_walk", lambda self: walks.append(1) or walk(self))
+    monkeypatch.setattr(Cache, "_walk", lambda self, *args: walks.append(1) or walk(self, *args))
     for i in range(50):
         cache.put_bytes(key(str(i)), b"x" * 1000)
     # One for every tenth of the cap until it is full, and then none till they have aged.
@@ -605,6 +604,7 @@ def test_a_full_filesystem_makes_room_for_the_next_put(tmp_path: Path, key, monk
     assert [i for i in range(4) if cache.contains(key(str(i)))] == [2, 3]
     cache.put_bytes(key("new"), b"x")
     assert cache.contains(key("new"))
+    assert cache.stats().evictions == 2, "once for the put that found no room"
 
 
 def test_removing_what_others_put_does_not_lower_the_count(tmp_path: Path, key):
@@ -659,9 +659,62 @@ def test_delete_and_clear(cache: Cache, key):
     path = cache.get_path(key("b"))
     assert path is not None
     path.with_suffix(".pin").touch()
-    cache.clear()
+    assert cache.clear() == 0
     assert files(cache) == set()
     assert cache.size_bytes == 0
+
+
+def test_clear_says_how_many_it_could_not_remove(cache: Cache, key, monkeypatch):
+    for name in "abc":
+        cache.put_bytes(key(name), b"hello")
+    in_use = cache.get_path(key("b"))
+    unlink = Path.unlink
+
+    def refuse(self, missing_ok=False):
+        if self == in_use:
+            raise PermissionError(errno.EACCES, "in use")
+        unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert cache.clear() == 1
+    assert cache.contains(key("b")) and not cache.contains(key("a"))
+
+
+@pytest.fixture
+def unlistable(monkeypatch) -> Callable[[Path | None], None]:
+    """Makes one directory refuse to be listed, as each does when descriptors run out."""
+    scandir = os.scandir
+    refused: list[Path | None] = [None]
+
+    def refusing(path: Path):
+        if path == refused[0]:
+            raise OSError(errno.EMFILE, "too many open files")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+
+    def refuse(path: Path | None) -> None:
+        refused[0] = path
+
+    return refuse
+
+
+@pytest.mark.parametrize("level", range(4))
+def test_clear_raises_when_it_could_not_look(cache: Cache, key, unlistable, level):
+    cache.put_bytes(key("a", "acme"), b"hello")
+    cache.put_bytes(key("b", "other"), b"hello")
+    path = cache.get_path(key("a", "acme"))
+    assert path is not None
+    size = cache.size_bytes
+    unlistable(path.parents[level])
+    with pytest.raises(OSError, match="too many open files"):
+        cache.clear()
+    assert cache.contains(key("a", "acme"))
+    assert cache.contains(key("b", "other")) == (level == 3), "the rest is removed"
+    assert cache.size_bytes == size, "never less than there is"
+    unlistable(None)
+    assert cache.clear() == 0
+    assert not cache.contains(key("a", "acme")) and cache.size_bytes == 0
 
 
 def test_stats_are_per_tenant(cache: Cache, key):
@@ -719,6 +772,74 @@ def test_every_eviction_is_reported(tmp_path: Path, key):
     assert reports == [EvictionReport(3, 3 * SMALL, 2 * SMALL)]
     cache.evict(to_bytes=0)
     assert reports[1:] == [EvictionReport(1, SMALL, SMALL)], "the last is too new"
+
+
+def test_an_entry_another_process_evicted_is_not_reported(tmp_path: Path, key, monkeypatch):
+    reports: list[EvictionReport] = []
+    cache = Cache(tmp_path / "root", max_bytes=2**20, on_evict=reports.append)
+    for name in ("a", "b"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    remove = recondo.core._remove
+
+    def another_first(path: Path) -> int:
+        remove(path)
+        return remove(path)
+
+    monkeypatch.setattr(recondo.core, "_remove", another_first)
+    assert cache.evict(to_bytes=0) == EvictionReport(0, 0, 0)
+    assert reports == []
+
+
+def test_room_another_process_made_does_not_stop_the_next_eviction(
+    tmp_path: Path, key, monkeypatch
+):
+    cache = Cache(tmp_path / "root", max_bytes=2**20, watermark=0.5)
+    for i in range(4):
+        cache.put_bytes(key(str(i)), b"x")
+        age(cache, key(str(i)), 1000 - i)
+
+    def full(self, data):
+        self.error = OSError(errno.ENOSPC, "No space left on device")
+        raise self.error
+
+    monkeypatch.setattr(recondo.core._File, "write", full)
+    remove = recondo.core._remove
+
+    def another_first(path: Path) -> int:
+        remove(path)
+        return remove(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recondo.core, "_remove", another_first)
+        cache.put_bytes(key("new"), b"x")
+    assert [i for i in range(4) if cache.contains(key(str(i)))] == [2, 3]
+    cache.put_bytes(key("new"), b"x")
+    assert [i for i in range(4) if cache.contains(key(str(i)))] == [3]
+
+
+def test_what_on_evict_raises_comes_after_the_put(tmp_path: Path, key, monkeypatch):
+    def on_evict(report: EvictionReport) -> None:
+        raise RuntimeError("the metrics are down")
+
+    cache = Cache(tmp_path / "root", max_bytes=2 * SMALL, watermark=0.5, on_evict=on_evict)
+    for name in ("a", "b"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    replace = os.replace
+
+    def across(a, b):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        replace(a, b)
+
+    monkeypatch.setattr(os, "replace", across)
+    with pytest.raises(RuntimeError, match="metrics"):
+        cache.put_file(key("c"), src)
+    assert cache.get_bytes(key("c")) == b"hello"
+    assert not src.exists()
 
 
 # The machine going down
@@ -807,13 +928,83 @@ def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot
     assert not Cache(root, max_bytes=2**20).contains(key("a"))
 
 
-def test_a_platform_with_no_boot_id_drops_nothing(tmp_path: Path, key, boot, caplog):
-    caplog.set_level(logging.INFO)
-    boot(None)
+def test_a_root_that_was_emptied_still_notices_a_restart(tmp_path: Path, key, boot):
     root = tmp_path / "root"
-    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
+    cache = Cache(root, max_bytes=2**20)
+    shutil.rmtree(root / "v1")
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.contains(key("a"))
+    boot("second")
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
+def test_a_restart_is_looked_at_again_when_a_directory_could_not_be_listed(
+    tmp_path: Path, key, boot, unlistable
+):
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    path = cache.get_path(key("a"))
+    assert path is not None
+    boot("second")
+    unlistable(path.parent)
     assert Cache(root, max_bytes=2**20).contains(key("a"))
-    assert "No boot id" in caplog.text
+    unlistable(None)
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
+def test_only_a_platform_with_no_boot_id_flushes(tmp_path: Path, key, boot, monkeypatch):
+    placed_before: list[bool] = []
+    fsync = os.fsync
+
+    def recording(fd: int) -> None:
+        fsync(fd)
+        placed_before.append(cache.contains(key("b")))
+
+    monkeypatch.setattr(os, "fsync", recording)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    assert placed_before == []
+
+    boot(None)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    assert cache.contains(key("a")), "nothing says that the machine went down"
+    cache.put_bytes(key("b"), b"hello")
+    assert placed_before == [False]
+
+
+def test_a_read_only_file_is_flushed_too(tmp_path: Path, key, boot):
+    boot(None)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    src.chmod(0o444)
+    cache.put_file(key("a"), src)
+    assert cache.contains(key("a"))
+
+
+def test_what_could_not_be_flushed_is_not_cached(tmp_path: Path, key, boot, monkeypatch):
+    boot(None)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+
+    def refuse(fd: int) -> None:
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(os, "fsync", refuse)
+    cache.put_bytes(key("a"), b"hello")
+    assert not cache.contains(key("a"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows")
+def test_a_folder_with_the_read_only_attribute_is_a_root(tmp_path: Path, key):
+    root = tmp_path / "root"
+    root.mkdir()
+    root.chmod(0o555)
+    cache = Cache(root, max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.contains(key("a"))
+    assert cache.delete(key("a"))
+    root.chmod(0o777)
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="no boot id to read")

@@ -156,10 +156,11 @@ class Cache:
     every tenth of the cap it puts itself, so each can pass the cap by that much too.
 
     *on_evict* is given the report of each eviction here that removed something, in the
-    thread whose put or :meth:`evict` it was, which gets what it raises.
+    thread whose put or :meth:`evict` it was. That gets what it raises, once the put is done.
 
-    Nothing is fsynced. The first open after the machine went down drops what was put in
-    the last minute before that.
+    Nothing is fsynced: the first open after the machine went down drops what was put in the
+    last minute before that. Where the platform does not say that it did (Windows), each
+    entry is flushed to the disk instead, which makes a put slower.
     """
 
     def __init__(
@@ -188,6 +189,7 @@ class Cache:
         self._counts: dict[str, dict[str, int]] = {}
         self._size = 0
         self._put_since_walk = 0
+        self._no_room = False
         self._next_walk = 0.0
         self._start()
 
@@ -197,12 +199,16 @@ class Cache:
             pass
         else:
             _set_mode(self.root, mode)  # a mkdir's own is cut by the umask
-        self._mode = stat.S_IMODE(self.root.stat().st_mode)
+        # Windows shows a folder with the read-only attribute, which does not stop a write in
+        # it, as 555, and removes no file that has the attribute.
+        self._mode = stat.S_IMODE(self.root.stat().st_mode) | stat.S_IWUSR
         try:
             self._make_directory(self._version)
         except PermissionError:
             pass  # another user's, who has not opened it yet: empty until they do
-        self._drop_unflushed()
+        self._boot_id = current_boot_id()
+        if self._boot_id is not None:
+            self._drop_unflushed(self._boot_id)
         self._size = sum(e.size for e in self._walk())
         _open_caches.add(self)
 
@@ -289,7 +295,7 @@ class Cache:
     ) -> None:
         """Store *data*. An entry already there is kept: its bytes are these.
 
-        A put the disk refuses is logged and leaves a miss; it never raises. So is an entry
+        A put the disk refuses is logged and leaves a miss; it does not raise. So is an entry
         larger than *max_bytes*. *attrs* is JSON for people to read in the sidecar.
 
         Raises:
@@ -322,6 +328,7 @@ class Cache:
                     raise _WriteFailed(raw.error)
 
         self._put(key, fill, kind, attrs)
+        self._evict_if_due()
 
     def put_file(
         self,
@@ -366,6 +373,7 @@ class Cache:
                 src.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Cached, but %s could not be removed: %s", src, exc)
+        self._evict_if_due()
 
     def _put(
         self,
@@ -375,7 +383,7 @@ class Cache:
         attrs: layout.Attrs | None,
         undo: Callable[[Path], None] | None = None,
     ) -> bool:
-        """Whether the entry is there now."""
+        """Whether the entry is there now. The caller's last step is :meth:`_evict_if_due`."""
         if kind not in layout.KINDS:
             raise ValueError(f"kind is one of {', '.join(layout.KINDS)}, not {kind!r}")
         stem = self._stem(key)
@@ -389,11 +397,20 @@ class Cache:
             with _writing():
                 # Not the root: made again here it would have neither its mode nor its owner.
                 for directory in reversed(stem.relative_to(self.root).parents[:-1]):
-                    self._make_directory(self.root / directory)
+                    made = self._make_directory(self.root / directory)
+                    if (
+                        made
+                        and self._boot_id is not None
+                        and self.root / directory == self._version
+                    ):
+                        # Someone emptied the root, and the marker went with the rest.
+                        self._write_boot_id(self._boot_id)
             fill(temp)
             with _writing():
                 if kind == layout.ARROW and _check_file(temp, kind) is None:
                     raise ValueError("not a whole Arrow IPC stream")
+                if self._boot_id is None:
+                    _flush(temp)
                 _set_mode(temp, self._mode & 0o666)
                 info = temp.stat()
                 sidecar = layout.encode_sidecar(kind, info.st_size, info.st_mtime, attrs)
@@ -408,7 +425,7 @@ class Cache:
         except _WriteFailed as exc:
             logger.warning("Not cached: %s could not be written: %s", stem.name, exc)
             if exc.error.errno in _NO_SPACE:
-                self._evict_if_due(full=True)
+                self._no_room = True
             return False
         finally:
             if undo is not None:
@@ -444,12 +461,14 @@ class Cache:
         finally:
             _unlink(temp)
 
-    def _make_directory(self, path: Path) -> None:
+    def _make_directory(self, path: Path) -> bool:
+        """Whether it was not there."""
         try:
             path.mkdir()
         except FileExistsError:
-            return
+            return False
         _set_mode(path, self._mode)
+        return True
 
     # Removing
 
@@ -467,7 +486,7 @@ class Cache:
         """Remove the entries written first until at most *to_bytes* are used, by default
         what the watermark leaves. Pinned and just-written entries stay."""
         with self._evicting:
-            report = self._evict(self._target if to_bytes is None else to_bytes)
+            report, _ = self._evict(self._target if to_bytes is None else to_bytes)
         self._report(report)
         return report
 
@@ -475,27 +494,43 @@ class Cache:
         if report.evicted and self._on_evict is not None:
             self._on_evict(report)
 
-    def clear(self) -> None:
-        """Remove every entry, pinned ones too."""
+    def clear(self) -> int:
+        """Remove every entry, pinned ones too. How many are left: ones the system would not
+        remove, such as one in use on Windows.
+
+        Raises:
+            OSError: a directory could not be listed. What the others held is removed.
+        """
+        unlisted: list[OSError] = []
         with self._evicting:
-            entries = list(self._begin_walk())
-            left = 0
+            entries = list(self._begin_walk(unlisted))
+            left = kept = 0
             for entry in entries:
                 stem = _stem_of(entry.path)
                 if _remove(entry.path) or not entry.path.exists():
                     _unlink(_with_suffix(stem, layout.PIN_SUFFIX))
                 else:
                     left += entry.size
+                    kept += 1
+            if unlisted:
+                raise unlisted[0]
             self._end_walk(left)
+        return kept
 
-    def _evict_if_due(self, *, full: bool = False) -> None:
-        """Look at what is in the root, and evict if it is over the cap, or *full*: if the
-        filesystem has no room, which other files may be taking."""
+    def _evict_if_due(self) -> None:
+        """After a put: if it is time to, look at what is in the root, and evict if it is over
+        the cap, or if the filesystem had no room, which other files may be taking."""
+        with self._lock:
+            full, self._no_room = self._no_room, False
+            # A walk counts what other processes put as well.
+            due = self._size > self.max_bytes or self._put_since_walk > self.max_bytes // 10
+        if not (due or full):
+            return
         if time.monotonic() < self._next_walk or not self._evicting.acquire(blocking=False):
             return  # another thread's walk is this one's too
         try:
-            report = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
-            if report.size_bytes > self.max_bytes or (full and not report.evicted):
+            report, gone = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
+            if report.size_bytes > self.max_bytes or (full and not gone):
                 # What is left is pinned, in use or too young. Another walk before the
                 # young have aged would find the same, once for every put.
                 self._next_walk = time.monotonic() + max(self._grace, 1)
@@ -507,7 +542,11 @@ class Cache:
     def _target(self) -> int:
         return int(self.max_bytes * self._watermark)
 
-    def _evict(self, target: int, *, over: int = 0, full: bool = False) -> EvictionReport:
+    def _evict(
+        self, target: int, *, over: int = 0, full: bool = False
+    ) -> tuple[EvictionReport, int]:
+        """What this removed, and how many entries went, another process's evictions of what
+        this walk listed among them."""
         now = time.time()
 
         def last_used(entry: _Found) -> float:
@@ -518,21 +557,24 @@ class Cache:
         size = sum(e.size for e in entries)
         if full:
             target = min(target, int(size * self._watermark))
-        evicted = freed = 0
+        evicted = freed = gone = 0
         for entry in entries if size > over else ():
             if size <= target or last_used(entry) > now - self._grace:
                 break
             if entry.pinned:
                 continue
-            _remove(entry.path)
-            if entry.path.exists():
+            removed = _remove(entry.path)
+            if not removed and entry.path.exists():
                 continue  # Windows keeps a file someone has open
             size -= entry.size
+            gone += 1
+            if not removed:
+                continue  # another process's eviction got there first
             evicted += 1
             freed += entry.size
             self._count(entry.tenant, evictions=1, bytes_evicted=entry.size)
         self._end_walk(size)
-        return EvictionReport(evicted, freed, size)
+        return EvictionReport(evicted, freed, size), gone
 
     def entries(self) -> Generator[Entry]:
         """Every entry in the root, of every tenant and process, in no order. It reads each
@@ -546,34 +588,41 @@ class Cache:
                 attrs={} if sidecar is None else sidecar.attrs,
             )
 
-    def _begin_walk(self) -> Generator[_Found]:
+    def _begin_walk(self, unlisted: list[OSError] | None = None) -> Generator[_Found]:
         with self._lock:
             self._put_since_walk = 0
-        return self._walk()
+        return self._walk(unlisted)
 
     def _end_walk(self, size: int) -> None:
         with self._lock:
             # A put the walk also saw counts twice until the next one: early, never late.
             self._size = size + self._put_since_walk
 
-    def _walk(self) -> Generator[_Found]:
-        """Every entry, removing on the way what dead writers left."""
+    def _walk(self, unlisted: list[OSError] | None = None) -> Generator[_Found]:
+        """Every entry, removing on the way what dead writers left. Why a directory could not
+        be listed is added to *unlisted*, for a caller that may not miss an entry."""
         now = time.time()
-        for tenant in _subdirectories(self._version, _TENANT):
-            for outer in _subdirectories(tenant, _SHARD):
-                for shard in _subdirectories(outer, _SHARD):
-                    yield from self._walk_shard(shard, tenant.name, now)
+        errors = [] if unlisted is None else unlisted
+        for tenant in _subdirectories(self._version, _TENANT, errors):
+            for outer in _subdirectories(tenant, _SHARD, errors):
+                for shard in _subdirectories(outer, _SHARD, errors):
+                    yield from self._walk_shard(shard, tenant.name, now, errors)
 
-    def _walk_shard(self, shard: Path, tenant: str, now: float) -> Generator[_Found]:
+    def _walk_shard(
+        self, shard: Path, tenant: str, now: float, errors: list[OSError]
+    ) -> Generator[_Found]:
         files: dict[str, os.stat_result] = {}
         try:
             with os.scandir(shard) as listing:
                 for item in listing:
                     try:
                         files[item.name] = item.stat(follow_symlinks=False)
-                    except OSError:
+                    except FileNotFoundError:
                         continue  # gone since it was listed
-        except OSError:
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            errors.append(exc)
             return
         for name, info in files.items():
             stem, _, suffix = name.partition(".")
@@ -596,13 +645,9 @@ class Cache:
                 if orphan and now - info.st_mtime > _DEAD_TEMP_SECONDS:
                     _unlink(shard / name)
 
-    def _drop_unflushed(self) -> None:
+    def _drop_unflushed(self, boot_id: str) -> None:
         """On the first open since the machine went down, remove what was put in the last
         minute before: its bytes may never have reached the disk."""
-        boot_id = current_boot_id()
-        if boot_id is None:
-            logger.info("No boot id here: a torn entry is caught only by its markers or size")
-            return
         marker = self._version / layout.BOOT_ID_FILE
         try:
             # A marker the crash damaged is one from another boot.
@@ -619,7 +664,8 @@ class Cache:
             ahead = time.time() + _CLOCK_SLACK_SECONDS
             dropped: list[_Found] = []
             last_minute: list[tuple[float, _Found]] = []
-            for entry in sorted(self._walk(), key=lambda e: e.mtime, reverse=True):
+            unlisted: list[OSError] = []
+            for entry in sorted(self._walk(unlisted), key=lambda e: e.mtime, reverse=True):
                 # No entry was put after its mtime, so the rest were all put earlier still.
                 if entry.mtime < newest - _UNFLUSHED_SECONDS:
                     break
@@ -633,11 +679,17 @@ class Cache:
             for entry in dropped:
                 _remove(entry.path)
             logger.info("The machine restarted: dropped %d entries put just before", len(dropped))
+            if unlisted:
+                logger.warning("Not all was checked, so the next open does: %s", unlisted[0])
+                return
+        self._write_boot_id(boot_id)
+
+    def _write_boot_id(self, boot_id: str) -> None:
         temp = self._version / f"{layout.BOOT_ID_FILE}.{secrets.token_hex(8)}{layout.TEMP_SUFFIX}"
         try:
             temp.write_text(boot_id)
             _set_mode(temp, self._mode & 0o666)
-            os.replace(temp, marker)
+            os.replace(temp, self._version / layout.BOOT_ID_FILE)
         except OSError as exc:
             _unlink(temp)
             logger.warning("The boot id could not be recorded: %s", exc)
@@ -680,10 +732,6 @@ class Cache:
         with self._lock:
             self._size += size
             self._put_since_walk += size
-            # A walk counts what other processes put as well.
-            due = self._size > self.max_bytes or self._put_since_walk > self.max_bytes // 10
-        if due:
-            self._evict_if_due()
 
     def _uncount(self, removed: int) -> None:
         with self._lock:
@@ -720,6 +768,17 @@ class Cache:
     def _drop_damaged(self, path: Path) -> None:
         logger.warning("A damaged entry is removed: %s", path)
         self._uncount(_remove(path))
+
+
+def _flush(path: Path) -> None:
+    # A failure makes the put a miss, on a volume that cannot flush too: the one errno that
+    # Windows documents, EBADF, does not tell that from a failing disk, whose damage nothing
+    # would notice later.
+    # Windows flushes only through a descriptor that may write, and put_file may have been
+    # given a read-only file.
+    _set_mode(path, 0o600)
+    with open(path, "r+b") as file:
+        os.fsync(file.fileno())
 
 
 def _with_suffix(stem: Path, suffix: str) -> Path:
@@ -812,7 +871,7 @@ def _disk(size: int) -> int:
     return max(1, -(-size // _BLOCK)) * _BLOCK
 
 
-def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
+def _subdirectories(path: Path, name: re.Pattern[str], errors: list[OSError]) -> list[Path]:
     try:
         with os.scandir(path) as listing:
             return [
@@ -820,7 +879,10 @@ def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
                 for item in listing
                 if name.fullmatch(item.name) and item.is_dir(follow_symlinks=False)
             ]
-    except OSError:
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        errors.append(exc)
         return []
 
 
