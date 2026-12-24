@@ -112,9 +112,9 @@ def get_arrow(cache: Cache, key: Key) -> pa.RecordBatchReader | arro3.core.Recor
     of the file, valid for as long as they are held, an eviction notwithstanding. With arro3
     alone it is an ``arro3.core.RecordBatchReader`` over a copy.
 
-    An entry damaged between its ends, which a miss does not catch, raises what the library
-    raises, here or as it is read: :meth:`Cache.delete` it. pyarrow's is a ``ValueError`` or
-    an ``OSError``.
+    Only an entry's first and last bytes are checked. Damage between them raises whatever the
+    library raises, reads as other values, or can crash it: Arrow readers trust their input.
+    An entry that does raise is there until :meth:`Cache.delete`.
     """
     path = cache.get_path(key)
     if path is None:
@@ -129,7 +129,11 @@ def get_arrow(cache: Cache, key: Key) -> pa.RecordBatchReader | arro3.core.Recor
             source = pa.memory_map(str(path))
         except OSError:
             return None
-        return ipc.open_stream(source)
+        try:
+            return ipc.open_stream(source)
+        except (pa.ArrowException, OSError):
+            source.close()  # see get_table
+            raise
     from arro3.io import read_ipc_stream
 
     try:
@@ -141,4 +145,11 @@ def get_arrow(cache: Cache, key: Key) -> pa.RecordBatchReader | arro3.core.Recor
 def get_table(cache: Cache, key: Key) -> pa.Table | arro3.core.Table | None:
     """The whole entry as one table, of the library :func:`get_arrow` reads with."""
     reader = get_arrow(cache, key)
-    return None if reader is None else reader.read_all()
+    if reader is None:
+        return None
+    try:
+        return reader.read_all()
+    finally:
+        # Or an error's traceback would keep the file mapped, and Windows does not delete
+        # one that is.
+        del reader

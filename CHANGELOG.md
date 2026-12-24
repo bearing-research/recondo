@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.1 - 2026-12-24
+
+- On a platform that does not say when it went down (Windows), an entry is flushed to the
+  disk before its rename. A power loss there could leave one with zeros in the middle,
+  which nothing noticed. The layout's version stays 1: only a writer does more.
+- What `on_evict` raises comes once the put is done; `put_file` could leave its source.
+- An entry that another process evicted first is no longer counted or reported as evicted
+  here.
+- `Cache.clear` returns how many entries the system would not remove.
+- After an error, `get_arrow` and `get_table` close the file, which Windows would not
+  delete while the error was alive. Their docstring no longer promises that damage in the
+  middle of an entry raises.
+
 ## 0.1.0 - 2026-12-24
 
 - `Cache`: a directory of immutable entries under keys the caller hashes, shared by any

@@ -3,7 +3,6 @@ from __future__ import annotations
 import errno
 import io
 import json
-import logging
 import os
 import shutil
 import signal
@@ -605,6 +604,7 @@ def test_a_full_filesystem_makes_room_for_the_next_put(tmp_path: Path, key, monk
     assert [i for i in range(4) if cache.contains(key(str(i)))] == [2, 3]
     cache.put_bytes(key("new"), b"x")
     assert cache.contains(key("new"))
+    assert cache.stats().evictions == 2, "once for the put that found no room"
 
 
 def test_removing_what_others_put_does_not_lower_the_count(tmp_path: Path, key):
@@ -659,9 +659,25 @@ def test_delete_and_clear(cache: Cache, key):
     path = cache.get_path(key("b"))
     assert path is not None
     path.with_suffix(".pin").touch()
-    cache.clear()
+    assert cache.clear() == 0
     assert files(cache) == set()
     assert cache.size_bytes == 0
+
+
+def test_clear_says_how_many_it_could_not_remove(cache: Cache, key, monkeypatch):
+    for name in "abc":
+        cache.put_bytes(key(name), b"hello")
+    in_use = cache.get_path(key("b"))
+    unlink = Path.unlink
+
+    def refuse(self, missing_ok=False):
+        if self == in_use:
+            raise PermissionError(errno.EACCES, "in use")
+        unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    assert cache.clear() == 1
+    assert cache.contains(key("b")) and not cache.contains(key("a"))
 
 
 def test_stats_are_per_tenant(cache: Cache, key):
@@ -719,6 +735,47 @@ def test_every_eviction_is_reported(tmp_path: Path, key):
     assert reports == [EvictionReport(3, 3 * SMALL, 2 * SMALL)]
     cache.evict(to_bytes=0)
     assert reports[1:] == [EvictionReport(1, SMALL, SMALL)], "the last is too new"
+
+
+def test_an_entry_another_process_evicted_is_not_reported(tmp_path: Path, key, monkeypatch):
+    reports: list[EvictionReport] = []
+    cache = Cache(tmp_path / "root", max_bytes=2**20, on_evict=reports.append)
+    for name in ("a", "b"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    remove = recondo.core._remove
+
+    def another_first(path: Path) -> int:
+        remove(path)
+        return remove(path)
+
+    monkeypatch.setattr(recondo.core, "_remove", another_first)
+    assert cache.evict(to_bytes=0) == EvictionReport(0, 0, 0)
+    assert reports == []
+
+
+def test_what_on_evict_raises_comes_after_the_put(tmp_path: Path, key, monkeypatch):
+    def on_evict(report: EvictionReport) -> None:
+        raise RuntimeError("the metrics are down")
+
+    cache = Cache(tmp_path / "root", max_bytes=2 * SMALL, watermark=0.5, on_evict=on_evict)
+    for name in ("a", "b"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    replace = os.replace
+
+    def across(a, b):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        replace(a, b)
+
+    monkeypatch.setattr(os, "replace", across)
+    with pytest.raises(RuntimeError, match="metrics"):
+        cache.put_file(key("c"), src)
+    assert cache.get_bytes(key("c")) == b"hello"
+    assert not src.exists()
 
 
 # The machine going down
@@ -807,13 +864,24 @@ def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot
     assert not Cache(root, max_bytes=2**20).contains(key("a"))
 
 
-def test_a_platform_with_no_boot_id_drops_nothing(tmp_path: Path, key, boot, caplog):
-    caplog.set_level(logging.INFO)
+def test_only_a_platform_with_no_boot_id_flushes(tmp_path: Path, key, boot, monkeypatch):
+    placed_before: list[bool] = []
+    fsync = os.fsync
+
+    def recording(fd: int) -> None:
+        fsync(fd)
+        placed_before.append(cache.contains(key("b")))
+
+    monkeypatch.setattr(os, "fsync", recording)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    assert placed_before == []
+
     boot(None)
-    root = tmp_path / "root"
-    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
-    assert Cache(root, max_bytes=2**20).contains(key("a"))
-    assert "No boot id" in caplog.text
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    assert cache.contains(key("a")), "nothing says that the machine went down"
+    cache.put_bytes(key("b"), b"hello")
+    assert placed_before == [False]
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="no boot id to read")

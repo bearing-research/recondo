@@ -1,6 +1,6 @@
 [project]
 name = "recondo"
-version = "0.1.0"
+version = "0.1.1"
 description = "A cache for bytes that never change, on local disk or shared memory, with Arrow entries read through a memory map."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -156,10 +156,11 @@ class Cache:
     every tenth of the cap it puts itself, so each can pass the cap by that much too.
 
     *on_evict* is given the report of each eviction here that removed something, in the
-    thread whose put or :meth:`evict` it was, which gets what it raises.
+    thread whose put or :meth:`evict` it was. That gets what it raises, once the put is done.
 
-    Nothing is fsynced. The first open after the machine went down drops what was put in
-    the last minute before that.
+    Nothing is fsynced: the first open after the machine went down drops what was put in the
+    last minute before that. Where the platform does not say that it did (Windows), each
+    entry is flushed to the disk instead, which makes a put slower.
     """
 
     def __init__(
@@ -188,6 +189,7 @@ class Cache:
         self._counts: dict[str, dict[str, int]] = {}
         self._size = 0
         self._put_since_walk = 0
+        self._no_room = False
         self._next_walk = 0.0
         self._start()
 
@@ -202,7 +204,10 @@ class Cache:
             self._make_directory(self._version)
         except PermissionError:
             pass  # another user's, who has not opened it yet: empty until they do
-        self._drop_unflushed()
+        boot_id = current_boot_id()
+        self._flushes = boot_id is None
+        if boot_id is not None:
+            self._drop_unflushed(boot_id)
         self._size = sum(e.size for e in self._walk())
         _open_caches.add(self)
 
@@ -289,7 +294,7 @@ class Cache:
     ) -> None:
         """Store *data*. An entry already there is kept: its bytes are these.
 
-        A put the disk refuses is logged and leaves a miss; it never raises. So is an entry
+        A put the disk refuses is logged and leaves a miss; it does not raise. So is an entry
         larger than *max_bytes*. *attrs* is JSON for people to read in the sidecar.
 
         Raises:
@@ -322,6 +327,7 @@ class Cache:
                     raise _WriteFailed(raw.error)
 
         self._put(key, fill, kind, attrs)
+        self._evict_if_due()
 
     def put_file(
         self,
@@ -366,6 +372,7 @@ class Cache:
                 src.unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning("Cached, but %s could not be removed: %s", src, exc)
+        self._evict_if_due()
 
     def _put(
         self,
@@ -375,7 +382,7 @@ class Cache:
         attrs: layout.Attrs | None,
         undo: Callable[[Path], None] | None = None,
     ) -> bool:
-        """Whether the entry is there now."""
+        """Whether the entry is there now. The caller's last step is :meth:`_evict_if_due`."""
         if kind not in layout.KINDS:
             raise ValueError(f"kind is one of {', '.join(layout.KINDS)}, not {kind!r}")
         stem = self._stem(key)
@@ -395,6 +402,8 @@ class Cache:
                 if kind == layout.ARROW and _check_file(temp, kind) is None:
                     raise ValueError("not a whole Arrow IPC stream")
                 _set_mode(temp, self._mode & 0o666)
+                if self._flushes:
+                    _flush(temp)
                 info = temp.stat()
                 sidecar = layout.encode_sidecar(kind, info.st_size, info.st_mtime, attrs)
                 placed = self._place(temp, entry, key)
@@ -408,7 +417,7 @@ class Cache:
         except _WriteFailed as exc:
             logger.warning("Not cached: %s could not be written: %s", stem.name, exc)
             if exc.error.errno in _NO_SPACE:
-                self._evict_if_due(full=True)
+                self._no_room = True
             return False
         finally:
             if undo is not None:
@@ -475,22 +484,31 @@ class Cache:
         if report.evicted and self._on_evict is not None:
             self._on_evict(report)
 
-    def clear(self) -> None:
-        """Remove every entry, pinned ones too."""
+    def clear(self) -> int:
+        """Remove every entry, pinned ones too. How many are left: ones the system would not
+        remove, such as one in use on Windows."""
         with self._evicting:
             entries = list(self._begin_walk())
-            left = 0
+            left = kept = 0
             for entry in entries:
                 stem = _stem_of(entry.path)
                 if _remove(entry.path) or not entry.path.exists():
                     _unlink(_with_suffix(stem, layout.PIN_SUFFIX))
                 else:
                     left += entry.size
+                    kept += 1
             self._end_walk(left)
+        return kept
 
-    def _evict_if_due(self, *, full: bool = False) -> None:
-        """Look at what is in the root, and evict if it is over the cap, or *full*: if the
-        filesystem has no room, which other files may be taking."""
+    def _evict_if_due(self) -> None:
+        """After a put: if it is time to, look at what is in the root, and evict if it is over
+        the cap, or if the filesystem had no room, which other files may be taking."""
+        with self._lock:
+            full, self._no_room = self._no_room, False
+            # A walk counts what other processes put as well.
+            due = self._size > self.max_bytes or self._put_since_walk > self.max_bytes // 10
+        if not (due or full):
+            return
         if time.monotonic() < self._next_walk or not self._evicting.acquire(blocking=False):
             return  # another thread's walk is this one's too
         try:
@@ -524,10 +542,12 @@ class Cache:
                 break
             if entry.pinned:
                 continue
-            _remove(entry.path)
-            if entry.path.exists():
+            removed = _remove(entry.path)
+            if not removed and entry.path.exists():
                 continue  # Windows keeps a file someone has open
             size -= entry.size
+            if not removed:
+                continue  # another process's eviction got there first
             evicted += 1
             freed += entry.size
             self._count(entry.tenant, evictions=1, bytes_evicted=entry.size)
@@ -596,13 +616,9 @@ class Cache:
                 if orphan and now - info.st_mtime > _DEAD_TEMP_SECONDS:
                     _unlink(shard / name)
 
-    def _drop_unflushed(self) -> None:
+    def _drop_unflushed(self, boot_id: str) -> None:
         """On the first open since the machine went down, remove what was put in the last
         minute before: its bytes may never have reached the disk."""
-        boot_id = current_boot_id()
-        if boot_id is None:
-            logger.info("No boot id here: a torn entry is caught only by its markers or size")
-            return
         marker = self._version / layout.BOOT_ID_FILE
         try:
             # A marker the crash damaged is one from another boot.
@@ -680,10 +696,6 @@ class Cache:
         with self._lock:
             self._size += size
             self._put_since_walk += size
-            # A walk counts what other processes put as well.
-            due = self._size > self.max_bytes or self._put_since_walk > self.max_bytes // 10
-        if due:
-            self._evict_if_due()
 
     def _uncount(self, removed: int) -> None:
         with self._lock:
@@ -720,6 +732,12 @@ class Cache:
     def _drop_damaged(self, path: Path) -> None:
         logger.warning("A damaged entry is removed: %s", path)
         self._uncount(_remove(path))
+
+
+def _flush(path: Path) -> None:
+    # Windows flushes only through a descriptor that may write.
+    with open(path, "r+b") as file:
+        os.fsync(file.fileno())
 
 
 def _with_suffix(stem: Path, suffix: str) -> Path:

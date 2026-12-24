@@ -44,7 +44,8 @@ must produce.
 7. An entry that is there and whole is not written again. Two writers may still race:
    both renames succeed and the last one stands. Where the system refuses to replace a file
    in use (Windows), the entry already there stands, and the put has succeeded.
-8. Nothing is fsynced. See rule 14.
+8. Nothing is fsynced where rule 14 can be followed. Where the platform has no boot id,
+   flush the entry's file before its rename.
 9. The root's mode and owner are the caller's choice, and what is in it is as open as it is:
    directories take its mode, files the same without the execute bits. A writer that finds
    no root does not make one.
@@ -75,7 +76,7 @@ must produce.
     then write the new id. An entry created over a minute in the future does not count as the
     newest, and is removed too. With no `boot_id` file, only write it; one with anything else
     in it differs, and one that cannot be read is left for the next open. Where the platform
-    has no boot id, skip this rule.
+    has no boot id, rule 8 does this job.
 
 ## Versions
 

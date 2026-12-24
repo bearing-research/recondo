@@ -164,9 +164,10 @@ jobs:
         with:
           name: dist
           path: dist
+      # No skip-existing: PyPI takes a file it has again if it is the same, so a re-run is
+      # fine, and refuses one a later toolchain built differently, which the GitHub release
+      # would otherwise attach and attest in place of the published one.
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # v1.14.2
-        with:
-          skip-existing: true
 
   # After PyPI, so a GitHub release never names a version pip cannot install.
   github-release:
