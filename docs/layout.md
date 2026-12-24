@@ -74,7 +74,8 @@ must produce.
     look whole. Take the newest `created_at` of any entry (its mtime where there is no
     sidecar), remove every entry created within 60 seconds of it, pinned or not, and only
     then write the new id. An entry created over a minute in the future does not count as the
-    newest, and is removed too. With no `boot_id` file, only write it; one with anything else
+    newest, and is removed too. With no `boot_id` file, only write it, and write it with the
+    version directory if a put finds that gone; one with anything else
     in it differs, and one that cannot be read is left for the next open. Where the platform
     has no boot id, rule 8 does this job.
 

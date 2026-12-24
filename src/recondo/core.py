@@ -206,10 +206,9 @@ class Cache:
             self._make_directory(self._version)
         except PermissionError:
             pass  # another user's, who has not opened it yet: empty until they do
-        boot_id = current_boot_id()
-        self._flushes = boot_id is None
-        if boot_id is not None:
-            self._drop_unflushed(boot_id)
+        self._boot_id = current_boot_id()
+        if self._boot_id is not None:
+            self._drop_unflushed(self._boot_id)
         self._size = sum(e.size for e in self._walk())
         _open_caches.add(self)
 
@@ -398,12 +397,19 @@ class Cache:
             with _writing():
                 # Not the root: made again here it would have neither its mode nor its owner.
                 for directory in reversed(stem.relative_to(self.root).parents[:-1]):
-                    self._make_directory(self.root / directory)
+                    made = self._make_directory(self.root / directory)
+                    if (
+                        made
+                        and self._boot_id is not None
+                        and self.root / directory == self._version
+                    ):
+                        # Someone emptied the root, and the marker went with the rest.
+                        self._write_boot_id(self._boot_id)
             fill(temp)
             with _writing():
                 if kind == layout.ARROW and _check_file(temp, kind) is None:
                     raise ValueError("not a whole Arrow IPC stream")
-                if self._flushes:
+                if self._boot_id is None:
                     _flush(temp)
                 _set_mode(temp, self._mode & 0o666)
                 info = temp.stat()
@@ -455,12 +461,14 @@ class Cache:
         finally:
             _unlink(temp)
 
-    def _make_directory(self, path: Path) -> None:
+    def _make_directory(self, path: Path) -> bool:
+        """Whether it was not there."""
         try:
             path.mkdir()
         except FileExistsError:
-            return
+            return False
         _set_mode(path, self._mode)
+        return True
 
     # Removing
 
@@ -656,11 +664,14 @@ class Cache:
             for entry in dropped:
                 _remove(entry.path)
             logger.info("The machine restarted: dropped %d entries put just before", len(dropped))
+        self._write_boot_id(boot_id)
+
+    def _write_boot_id(self, boot_id: str) -> None:
         temp = self._version / f"{layout.BOOT_ID_FILE}.{secrets.token_hex(8)}{layout.TEMP_SUFFIX}"
         try:
             temp.write_text(boot_id)
             _set_mode(temp, self._mode & 0o666)
-            os.replace(temp, marker)
+            os.replace(temp, self._version / layout.BOOT_ID_FILE)
         except OSError as exc:
             _unlink(temp)
             logger.warning("The boot id could not be recorded: %s", exc)

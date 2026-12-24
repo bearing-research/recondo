@@ -891,6 +891,16 @@ def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot
     assert not Cache(root, max_bytes=2**20).contains(key("a"))
 
 
+def test_a_root_that_was_emptied_still_notices_a_restart(tmp_path: Path, key, boot):
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    shutil.rmtree(root / "v1")
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.contains(key("a"))
+    boot("second")
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
 def test_only_a_platform_with_no_boot_id_flushes(tmp_path: Path, key, boot, monkeypatch):
     placed_before: list[bool] = []
     fsync = os.fsync
