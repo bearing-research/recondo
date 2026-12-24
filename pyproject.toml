@@ -1,0 +1,72 @@
+[project]
+name = "recondo"
+version = "0.1.0"
+description = "A cache for bytes that never change, on local disk or shared memory, with Arrow entries read through a memory map."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Fangchen Li" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+# The core is stdlib only; recondo.arrow needs one of the extras.
+dependencies = []
+
+[project.optional-dependencies]
+# Writes 64-byte aligned streams, and is a tenth of pyarrow's install.
+arro3 = ["arro3-io>=0.9.1"]
+# The one reader that maps an entry without copying it.
+pyarrow = ["pyarrow>=18.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/bearing-research/recondo"
+Repository = "https://github.com/bearing-research/recondo"
+Changelog = "https://github.com/bearing-research/recondo/blob/main/CHANGELOG.md"
+
+[build-system]
+requires = ["uv_build>=0.13.1,<0.14"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-timeout>=2.3.0",
+    # The same ruff as .pre-commit-config.yaml.
+    "ruff==0.17.1",
+    "pre-commit>=4.0.0",
+    # Pinned like ruff: a new ty can find new errors in unchanged code.
+    "ty==0.0.95",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
+timeout_method = "thread"
+filterwarnings = ["error"]
+
+[tool.ty.environment]
+python-version = "3.12"
+python = ".venv"
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# And no Any, no catch-all except, no test that expects just an Exception.
+select = ["E", "F", "I", "UP", "ANN401", "B017", "BLE001", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = "Name the type; a Protocol does for what several libraries provide."
