@@ -111,21 +111,31 @@ def get_arrow(cache: Cache, key: Key) -> pa.RecordBatchReader | arro3.core.Recor
     With pyarrow it is a ``pyarrow.RecordBatchReader`` whose batches point into a memory map
     of the file, valid for as long as they are held, an eviction notwithstanding. With arro3
     alone it is an ``arro3.core.RecordBatchReader`` over a copy.
+
+    An entry damaged between its ends, which a miss does not catch, raises what the library
+    raises, here or as it is read: :meth:`Cache.delete` it. pyarrow's is a ``ValueError`` or
+    an ``OSError``.
     """
     path = cache.get_path(key)
     if path is None:
         return None
+    # A file that cannot be opened now was evicted since, or this process has no descriptors
+    # left: a miss, as for get_bytes. What is wrong inside it is raised.
+    if _HAS_PYARROW:
+        import pyarrow as pa
+        from pyarrow import ipc
+
+        try:
+            source = pa.memory_map(str(path))
+        except OSError:
+            return None
+        return ipc.open_stream(source)
+    from arro3.io import read_ipc_stream
+
     try:
-        if _HAS_PYARROW:
-            import pyarrow as pa
-            from pyarrow import ipc
-
-            return ipc.open_stream(pa.memory_map(str(path)))
-        from arro3.io import read_ipc_stream
-
-        return read_ipc_stream(path)
-    except FileNotFoundError:
-        return None  # evicted since
+        return read_ipc_stream(path)  # its errors about what is inside are not OSErrors
+    except OSError:
+        return None
 
 
 def get_table(cache: Cache, key: Key) -> pa.Table | arro3.core.Table | None:
