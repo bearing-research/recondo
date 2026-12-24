@@ -1,0 +1,530 @@
+from __future__ import annotations
+
+import errno
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+import recondo.core
+from recondo import Cache, Stats
+
+posix = pytest.mark.skipif(os.name == "nt", reason="POSIX")
+
+
+def age(cache: Cache, key, seconds: float) -> None:
+    """Make the entry look put *seconds* ago."""
+    path = cache.get_path(key)
+    assert path is not None
+    then = time.time() - seconds
+    os.utime(path, (then, then))
+    sidecar = path.with_name(path.name.partition(".")[0] + ".meta.json")
+    body = json.loads(sidecar.read_text())
+    body["created_at"] = path.stat().st_mtime
+    sidecar.write_text(json.dumps(body))
+
+
+def files(cache: Cache) -> set[str]:
+    return {p.name for p in cache.root.rglob("*") if p.is_file() and p.name != "boot_id"}
+
+
+# Reading and writing
+
+
+def test_what_is_put_is_read(cache: Cache, key):
+    assert cache.get_bytes(key("a")) is None
+    assert not cache.contains(key("a"))
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.get_bytes(key("a")) == b"hello"
+    path = cache.get_path(key("a"))
+    assert path is not None and path.read_bytes() == b"hello"
+    assert cache.contains(key("a"))
+    assert cache.get_bytes(key("b")) is None
+
+
+def test_two_tenants_share_nothing(cache: Cache, key):
+    cache.put_bytes(key("a", "acme"), b"theirs")
+    assert cache.get_bytes(key("a", "other")) is None
+
+
+def test_a_second_put_keeps_the_entry(cache: Cache, key):
+    cache.put_bytes(key("a"), b"first")
+    path = cache.get_path(key("a"))
+    assert path is not None
+    before = path.stat()
+    called = []
+    cache.put_stream(key("a"), called.append)
+    after = path.stat()
+    assert not called
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+
+
+@pytest.mark.parametrize("read", [Cache.get_bytes, Cache.get_path])
+def test_a_damaged_entry_is_a_miss_and_can_be_put_again(cache: Cache, key, caplog, read):
+    cache.put_bytes(key("a"), b"hello")
+    size = cache.size_bytes
+    path = cache.get_path(key("a"))
+    assert path is not None
+    path.write_bytes(b"hell")
+    assert read(cache, key("a")) is None
+    assert not path.exists()
+    assert "damaged" in caplog.text
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.get_bytes(key("a")) == b"hello"
+    assert abs(cache.size_bytes - size) < 10, "what was removed is no longer counted"
+
+
+def test_an_entry_that_cannot_be_read_now_is_a_miss_and_is_kept(cache: Cache, key, monkeypatch):
+    cache.put_bytes(key("a"), b"hello")
+
+    def refuse(self):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", refuse)
+        assert cache.get_bytes(key("a")) is None
+    assert cache.get_bytes(key("a")) == b"hello"
+
+
+def test_a_partial_stream_is_refused(cache: Cache, key, tmp_path: Path):
+    src = tmp_path / "src"
+    src.write_bytes(b"not a stream")
+    with pytest.raises(ValueError, match="IPC stream"):
+        cache.put_bytes(key("a"), b"not a stream", kind="arrowstream")
+    with pytest.raises(ValueError, match="IPC stream"):
+        cache.put_file(key("a"), src, kind="arrowstream")
+    assert src.exists()
+    with pytest.raises(ValueError, match="kind is one of"):
+        cache.put_bytes(key("a"), b"x", kind="../x")
+    with pytest.raises(TypeError):
+        cache.put_bytes(key("a"), b"x", attrs={"when": object()})
+    assert files(cache) == set()
+
+
+def test_put_file_takes_the_file(cache: Cache, key, tmp_path: Path):
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    os.utime(src, (1, 1))
+    cache.put_file(key("a"), src)
+    assert not src.exists()
+    path = cache.get_path(key("a"))
+    assert path is not None and path.read_bytes() == b"hello"
+    assert time.time() - path.stat().st_mtime < 60, "it is as old as its put, not its bytes"
+
+    src.write_bytes(b"hello")
+    cache.put_file(key("a"), src)
+    assert not src.exists(), "handed over, though the entry was there"
+
+
+def test_put_file_copies_from_another_filesystem(cache: Cache, key, tmp_path: Path, monkeypatch):
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    replace = os.replace
+
+    def across(a, b):
+        if Path(a) == src:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        replace(a, b)
+
+    monkeypatch.setattr(os, "replace", across)
+    cache.put_file(key("a"), src)
+    assert cache.get_bytes(key("a")) == b"hello"
+    assert not src.exists()
+
+
+@posix
+def test_put_file_refuses_a_link(cache: Cache, key, tmp_path: Path):
+    (tmp_path / "real").write_bytes(b"hello")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    with pytest.raises(ValueError, match="regular file"):
+        cache.put_file(key("a"), tmp_path / "link")
+    assert (tmp_path / "real").exists()
+
+
+# A put that fails
+
+
+def refuse_renames_onto(monkeypatch, suffix: str) -> None:
+    replace = os.replace
+
+    def full(a, b):
+        if str(b).endswith(suffix):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        replace(a, b)
+
+    monkeypatch.setattr(os, "replace", full)
+
+
+@pytest.mark.parametrize("suffix", [".bin", ".meta.json"])
+def test_a_put_the_disk_refuses_is_a_miss(cache, key, tmp_path, monkeypatch, caplog, suffix):
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    refuse_renames_onto(monkeypatch, suffix)
+    cache.put_bytes(key("a"), b"hello")
+    cache.put_file(key("a"), src)
+    assert cache.get_or_compute(key("a"), lambda: b"hello") == b"hello"
+    assert caplog.text.count("No space left") == 3
+    assert files(cache) == set()
+    assert src.read_bytes() == b"hello", "a file that was not stored is left where it was"
+    assert cache.size_bytes == 0
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
+def test_a_full_disk_is_a_miss_whatever_the_encoder_raises(cache, key, monkeypatch, caplog):
+    file = recondo.core._File
+    monkeypatch.setattr(recondo.core, "_File", lambda *_: file("/dev/full", "w"))
+
+    def rust(file):
+        try:
+            file.write(b"x" * 2**20)
+        except OSError as exc:
+            raise RuntimeError("Io error") from exc
+
+    cache.put_stream(key("a"), rust)
+    cache.put_stream(key("a"), lambda file: file.write(b"held in the buffer until the close"))
+    assert caplog.text.count("No space left") == 2
+
+
+def test_what_the_caller_raises_is_the_callers(cache: Cache, key):
+    def source_gone(file):
+        file.write(b"some")
+        raise FileNotFoundError("the lake")
+
+    with pytest.raises(FileNotFoundError, match="the lake"):
+        cache.put_stream(key("a"), source_gone)
+    assert files(cache) == set()
+
+
+def test_an_entry_over_the_cap_is_not_stored(tmp_path: Path, key, caplog):
+    cache = Cache(tmp_path / "root", max_bytes=1000)
+    cache.put_bytes(key("small"), b"x")
+    cache.put_bytes(key("large"), b"x" * 1001)
+    src = tmp_path / "src"
+    src.write_bytes(b"x" * 1001)
+    cache.put_file(key("large"), src)
+    assert src.exists()
+    assert not cache.contains(key("large"))
+    assert cache.contains(key("small")), "it did not push out what was there"
+    assert "over the cap" in caplog.text
+
+
+class Killed(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("last", ["entry renamed", "sidecar written", "sidecar renamed"])
+def test_a_writer_killed_at_any_step_leaves_a_whole_entry_or_none(
+    tmp_path: Path, key, monkeypatch, last: str, after: bool
+):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    steps = iter(["entry renamed", "sidecar written", "sidecar renamed"])
+
+    def dying(real):
+        def call(*args):
+            step = next(steps)
+            if step != last or after:
+                real(*args)
+            if step == last:
+                raise Killed
+
+        return call
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", dying(os.replace))
+        patch.setattr(Path, "write_bytes", dying(Path.write_bytes))
+        # The dead clean nothing up.
+        patch.setattr(recondo.core, "_unlink", lambda path: False)
+        with pytest.raises(Killed):
+            cache.put_bytes(key("a"), b"hello")
+    reopened = Cache(tmp_path / "root", max_bytes=2**20)
+    there = last != "entry renamed" or after
+    assert reopened.get_bytes(key("a")) == (b"hello" if there else None)
+    reopened.put_bytes(key("a"), b"hello")
+    assert reopened.get_bytes(key("a")) == b"hello"
+
+
+# Two writers of one key
+
+
+def test_the_later_of_two_writers_stands(cache: Cache, key):
+    def write(file):
+        cache.put_bytes(key("a"), b"hello")
+        file.write(b"hello")
+
+    cache.put_stream(key("a"), write)
+    assert cache.get_bytes(key("a")) == b"hello"
+
+
+def test_where_a_file_in_use_cannot_be_replaced_the_earlier_stands(
+    cache: Cache, key, tmp_path, monkeypatch, caplog
+):
+    """Windows, when a reader has the first writer's entry open."""
+    replace = os.replace
+
+    def windows(a, b):
+        if Path(b).exists():
+            raise PermissionError(errno.EACCES, "Access is denied")
+        replace(a, b)
+
+    def write(file):
+        cache.put_bytes(key("a"), b"hello")
+        file.write(b"hello")
+
+    monkeypatch.setattr(os, "replace", windows)
+    cache.put_stream(key("a"), write)
+    assert cache.get_bytes(key("a")) == b"hello"
+    assert not caplog.records
+    assert len(files(cache)) == 2
+    assert cache.stats().bytes_written == 5, "counted once"
+
+
+# One computation
+
+
+def test_threads_share_one_computation(cache: Cache, key):
+    computing, release = threading.Event(), threading.Event()
+    calls, results = [], []
+
+    def compute() -> bytes:
+        calls.append(1)
+        computing.set()
+        assert release.wait(30)
+        return b"hello"
+
+    def ask():
+        results.append(cache.get_or_compute(key("a"), compute))
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    assert computing.wait(30)
+    while cache.stats().misses < 8:
+        time.sleep(0.001)
+    release.set()
+    for thread in threads:
+        thread.join()
+    assert results == [b"hello"] * 8
+    assert calls == [1]
+
+
+def test_an_entry_stored_since_the_miss_is_not_computed(cache: Cache, key, monkeypatch):
+    def missed(self, key):
+        self.put_bytes(key, b"hello")
+
+    monkeypatch.setattr(Cache, "get_bytes", missed)
+    assert cache.get_or_compute(key("a"), lambda: pytest.fail("computed")) == b"hello"
+
+
+def test_a_failed_computation_is_not_remembered(cache: Cache, key):
+    def fail() -> bytes:
+        raise KeyError("no")
+
+    with pytest.raises(KeyError):
+        cache.get_or_compute(key("a"), fail)
+    assert cache.get_or_compute(key("a"), lambda: b"hello") == b"hello"
+
+
+# Eviction
+
+
+def test_the_oldest_go_first_down_to_the_watermark(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=10_000, watermark=0.5)
+    for i in range(8):
+        cache.put_bytes(key(str(i)), b"x" * 1000)
+        age(cache, key(str(i)), 1000 - i)
+    assert cache.stats().evictions == 0
+    cache.put_bytes(key("8"), b"x" * 1000)
+    cache.put_bytes(key("9"), b"x" * 1000)
+    kept = [i for i in range(10) if cache.contains(key(str(i)))]
+    assert kept == [6, 7, 8, 9]
+    assert cache.size_bytes == sum(p.stat().st_size for p in cache.root.rglob("*.*")) <= 5000
+    assert cache.stats().evictions == 6
+
+
+def test_pinned_and_new_entries_stay(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=10_000)
+    for name, seconds in (("pinned", 900), ("old", 800), ("new", 0)):
+        cache.put_bytes(key(name), b"x" * 1000)
+        age(cache, key(name), seconds)
+    path = cache.get_path(key("pinned"))
+    assert path is not None
+    path.with_suffix(".pin").touch()
+    report = cache.evict(to_bytes=0)
+    assert (report.evicted, cache.contains(key("old"))) == (1, False)
+    assert cache.contains(key("pinned")) and cache.contains(key("new"))
+    assert report.size_bytes == cache.size_bytes > 2000
+
+
+def test_an_entry_in_use_is_passed_over(tmp_path: Path, key, monkeypatch):
+    """Windows, when a reader has it open."""
+    cache = Cache(tmp_path / "root", max_bytes=10_000)
+    for i in range(3):
+        cache.put_bytes(key(str(i)), b"x" * 1000)
+        age(cache, key(str(i)), 1000 - i)
+    busy = cache.get_path(key("0"))
+    unlink = Path.unlink
+
+    def windows(self, missing_ok=False):
+        if self == busy:
+            raise PermissionError(errno.EACCES, "The process cannot access the file")
+        unlink(self, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", windows)
+    report = cache.evict(to_bytes=0)
+    assert report.evicted == 2
+    assert cache.get_bytes(key("0")) == b"x" * 1000
+    assert report.size_bytes == Cache(cache.root, max_bytes=2**20).size_bytes
+    assert not cache.delete(key("0"))
+    cache.clear()
+    assert cache.size_bytes == report.size_bytes
+
+
+def test_a_burst_over_the_cap_does_not_walk_for_every_put(tmp_path: Path, key, monkeypatch):
+    cache = Cache(tmp_path / "root", max_bytes=5000)
+    walks = []
+    walk = Cache._walk
+    monkeypatch.setattr(Cache, "_walk", lambda self: walks.append(1) or walk(self))
+    for i in range(50):
+        cache.put_bytes(key(str(i)), b"x" * 1000)
+    assert len(walks) == 1
+    assert all(cache.contains(key(str(i))) for i in range(50))
+
+
+def test_a_new_instance_counts_what_is_there(cache: Cache, key):
+    cache.put_bytes(key("a"), b"x" * 1000, attrs={"table": "events"})
+    assert Cache(cache.root, max_bytes=2**20).size_bytes == cache.size_bytes > 1000
+
+
+def test_what_dead_writers_left_is_removed(cache: Cache, key):
+    cache.put_bytes(key("a"), b"hello")
+    path = cache.get_path(key("a"))
+    assert path is not None
+    names = [path.stem + ".00.tmp", "ab" * 32 + ".meta.json"]
+    for name in names:
+        (path.parent / name).write_bytes(b"{}")
+    cache.evict()
+    assert set(names) < files(cache), "they may be a live writer's"
+    for name in names:
+        os.utime(path.parent / name, (1, 1))
+    cache.evict()
+    assert files(cache) == {path.name, path.stem + ".meta.json"}
+
+
+def test_delete_and_clear(cache: Cache, key):
+    for name in "abc":
+        cache.put_bytes(key(name), b"hello")
+    assert cache.delete(key("a"))
+    assert not cache.delete(key("a"))
+    assert not cache.contains(key("a")) and cache.contains(key("b"))
+    path = cache.get_path(key("b"))
+    assert path is not None
+    path.with_suffix(".pin").touch()
+    cache.clear()
+    assert files(cache) == set()
+    assert cache.size_bytes == 0
+
+
+def test_stats_are_per_tenant(cache: Cache, key):
+    cache.put_bytes(key("a", "acme"), b"hello")
+    cache.get_bytes(key("a", "acme"))
+    cache.get_path(key("a", "acme"))
+    cache.get_bytes(key("a", "other"))
+    assert cache.stats("acme") == Stats(hits=2, bytes_served=10, bytes_written=5)
+    assert cache.stats("other") == Stats(misses=1)
+    assert cache.stats() == Stats(hits=2, misses=1, bytes_served=10, bytes_written=5)
+    assert cache.stats("nobody") == Stats()
+
+
+# The machine going down
+
+
+@pytest.fixture
+def boot(monkeypatch) -> Callable[[str | None], None]:
+    def set_boot_id(boot_id: str | None) -> None:
+        monkeypatch.setattr(recondo.core, "current_boot_id", lambda: boot_id)
+
+    set_boot_id("first")
+    return set_boot_id
+
+
+def test_a_restart_drops_the_last_minute_before_it(tmp_path: Path, key, boot):
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    # The machine was down for a day: the minute is the last one it wrote in.
+    day = 86400
+    for name, seconds in (("newest", day), ("recent", day + 59), ("flushed", day + 61)):
+        cache.put_bytes(key(name), b"hello")
+        age(cache, key(name), seconds)
+    # Read since, so its mtime is the newest of all, but its bytes were flushed long ago.
+    cache.put_bytes(key("read"), b"hello")
+    age(cache, key("read"), day + 1000)
+    path = cache.get_path(key("read"))
+    assert path is not None
+    os.utime(path)
+
+    assert Cache(root, max_bytes=2**20).contains(key("newest")), "no restart, nothing dropped"
+    boot("second")
+    names = ["newest", "recent", "flushed", "read"]
+    reopened = Cache(root, max_bytes=2**20)
+    assert [n for n in names if reopened.contains(key(n))] == ["flushed", "read"]
+    assert reopened.size_bytes == Cache(root, max_bytes=2**20).size_bytes
+    assert [n for n in names if reopened.contains(key(n))] == ["flushed", "read"], "only once"
+
+
+def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot):
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    path = cache.get_path(key("a"))
+    assert path is not None
+    path.with_suffix(".meta.json").write_bytes(b"\0" * 20)
+    boot("second")
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
+def test_a_platform_with_no_boot_id_drops_nothing(tmp_path: Path, key, boot, caplog):
+    caplog.set_level(logging.INFO)
+    boot(None)
+    root = tmp_path / "root"
+    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
+    assert Cache(root, max_bytes=2**20).contains(key("a"))
+    assert "No boot id" in caplog.text
+
+
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="no boot id to read")
+def test_the_boot_id_is_the_machines():
+    from recondo.boot import current_boot_id
+
+    here = current_boot_id()
+    there = subprocess.check_output(
+        [sys.executable, "-c", "from recondo.boot import current_boot_id as b; print(b())"],
+        text=True,
+    ).strip()
+    assert here is not None and len(here) == 36
+    assert here == there
+
+
+# The root
+
+
+@posix
+def test_the_root_is_private_and_an_existing_one_is_left_alone(tmp_path: Path):
+    Cache(tmp_path / "new", max_bytes=1)
+    assert (tmp_path / "new").stat().st_mode & 0o777 == 0o700
+    (tmp_path / "shared").mkdir(mode=0o755)
+    Cache(tmp_path / "shared", max_bytes=1)
+    assert (tmp_path / "shared").stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("bad", [{"max_bytes": 0}, {"max_bytes": 1, "watermark": 0}])
+def test_a_cache_that_could_hold_nothing_is_refused(tmp_path: Path, bad: dict):
+    with pytest.raises(ValueError):
+        Cache(tmp_path, **bad)
