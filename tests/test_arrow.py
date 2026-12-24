@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import errno
 import subprocess
 import sys
 import tracemalloc
 from pathlib import Path
 
+import arro3.io
 import pyarrow as pa
 import pytest
 from arro3.io import read_ipc_stream
@@ -121,6 +123,36 @@ def test_a_miss_is_none(cache: Cache, key, monkeypatch):
     assert get_arrow(cache, key("a")) is None
     arro3_alone(monkeypatch)
     assert get_arrow(cache, key("a")) is None
+
+
+def test_an_entry_that_cannot_be_opened_now_is_a_miss_and_is_kept(cache: Cache, key, monkeypatch):
+    table = pa.table({"x": [1, 2, 3]})
+    put_arrow(cache, key("a"), table)
+
+    def no_descriptors(path):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pa, "memory_map", no_descriptors)
+        assert get_table(cache, key("a")) is None
+    with monkeypatch.context() as patch:
+        patch.setattr(recondo.arrow, "_HAS_PYARROW", False)
+        patch.setattr(arro3.io, "read_ipc_stream", no_descriptors)
+        assert get_table(cache, key("a")) is None
+    assert table.equals(get_table(cache, key("a")))
+
+
+def test_damage_between_the_ends_is_raised(cache: Cache, key):
+    put_arrow(cache, key("a"), pa.table({"x": [1, 2, 3]}))
+    path = cache.get_path(key("a"))
+    assert path is not None
+    data = bytearray(path.read_bytes())
+    message = data.index(layout.STREAM_HEAD, 4) + 8
+    data[message : message + 64] = bytes(64)
+    path.write_bytes(data)
+
+    with pytest.raises((ValueError, OSError)):
+        get_table(cache, key("a"))
 
 
 def test_a_reader_is_stored_batch_by_batch(cache: Cache, key):

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import recondo.core
-from recondo import Cache, Stats
+from recondo import Cache, Entry, EvictionReport, Stats
 
 # What the smallest entry takes: a block for it, and one for its sidecar.
 SMALL = 2 * 4096
@@ -673,6 +673,52 @@ def test_stats_are_per_tenant(cache: Cache, key):
     assert cache.stats("other") == Stats(misses=1)
     assert cache.stats() == Stats(hits=2, misses=1, bytes_served=10, bytes_written=5)
     assert cache.stats("nobody") == Stats()
+
+
+# Reporting
+
+
+def test_entries_lists_what_every_tenant_and_process_put(cache: Cache, key):
+    assert list(cache.entries()) == []
+    cache.put_bytes(key("a"), b"hello", attrs={"table": "events", "row_group": 3})
+    Cache(cache.root, max_bytes=2**20).put_bytes(key("b", "other"), b"hi")
+    listed = {entry.path: entry for entry in cache.entries()}
+    a, b = cache.get_path(key("a")), cache.get_path(key("b", "other"))
+    assert a is not None and b is not None
+    assert listed.keys() == {a, b}
+    assert listed[a] == Entry(a, 5, a.stat().st_mtime, {"table": "events", "row_group": 3})
+    assert (listed[b].size_bytes, listed[b].attrs) == (2, {})
+    assert a.stem == key("a").hex()
+
+
+@pytest.mark.parametrize("sidecar", [None, b"{", b'{"size_bytes": 5, "created_at": 1, "attrs": 3}'])
+def test_an_entry_with_a_bad_sidecar_is_listed_without_attrs(cache: Cache, key, sidecar):
+    cache.put_bytes(key("a"), b"hello", attrs={"table": "events"})
+    path = cache.get_path(key("a"))
+    assert path is not None
+    path.with_suffix(".meta.json").unlink()
+    if sidecar is not None:
+        path.with_suffix(".meta.json").write_bytes(sidecar)
+    [entry] = cache.entries()
+    assert (entry.path, entry.size_bytes, entry.attrs) == (path, 5, {})
+
+
+def test_every_eviction_is_reported(tmp_path: Path, key):
+    reports: list[EvictionReport] = []
+
+    def on_evict(report: EvictionReport) -> None:
+        reports.append(report)
+        cache.evict()  # it may use the cache
+
+    cache = Cache(tmp_path / "root", max_bytes=4 * SMALL, watermark=0.5, on_evict=on_evict)
+    for i in range(4):
+        cache.put_bytes(key(str(i)), b"x")
+        age(cache, key(str(i)), 1000 - i)
+    assert reports == [], "nothing was removed"
+    cache.put_bytes(key("4"), b"x")
+    assert reports == [EvictionReport(3, 3 * SMALL, 2 * SMALL)]
+    cache.evict(to_bytes=0)
+    assert reports[1:] == [EvictionReport(1, SMALL, SMALL)], "the last is too new"
 
 
 # The machine going down

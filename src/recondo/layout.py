@@ -12,6 +12,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 VERSION_DIR = "v1"
 BOOT_ID_FILE = "boot_id"
@@ -34,6 +35,12 @@ _HEX = re.compile(r"[0-9a-f]{32,128}")
 
 type Json = str | int | float | bool | None | Sequence[Json] | Mapping[str, Json]
 type Attrs = Mapping[str, Json]
+
+
+class Sidecar(NamedTuple):
+    size_bytes: int
+    created_at: float
+    attrs: Attrs
 
 
 def tenant_prefix(tenant: str) -> str:
@@ -65,14 +72,17 @@ def encode_sidecar(kind: str, size_bytes: int, created_at: float, attrs: Attrs |
     return json.dumps(sidecar, ensure_ascii=False, allow_nan=False).encode()
 
 
-def decode_sidecar(data: bytes) -> tuple[int, float] | None:
-    """The entry's size and when it was put, or ``None`` for a damaged sidecar."""
+def decode_sidecar(data: bytes) -> Sidecar | None:
+    """What a reader needs of a sidecar, or ``None`` for a damaged one."""
     try:
         sidecar = json.loads(data)
         size, created_at = int(sidecar["size_bytes"]), float(sidecar["created_at"])
+        attrs = sidecar.get("attrs")
     except (ValueError, KeyError, TypeError, OverflowError):
         return None
-    return (size, created_at) if math.isfinite(created_at) else None
+    if not math.isfinite(created_at):
+        return None
+    return Sidecar(size, created_at, attrs if isinstance(attrs, dict) else {})
 
 
 def is_whole_stream(head: bytes, tail: bytes, size: int) -> bool:

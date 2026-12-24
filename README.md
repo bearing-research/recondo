@@ -60,6 +60,12 @@ An evicted table stays mapped in whoever holds it, and its memory comes back whe
 of them lets go. Docker gives a container 64 MB of `/dev/shm` unless it is started with
 `--shm-size`; a budget that does not fit is refused.
 
+## Watching it
+
+`cache.stats()` counts what this process did, per tenant if asked; `cache.entries()` lists
+every entry with the `attrs` it was put with; and `Cache(..., on_evict=report)` calls
+`report` with what each eviction removed.
+
 ## What it promises
 
 - **A key's bytes never change.** That is the caller's promise. A put of a key that is
@@ -75,8 +81,8 @@ of them lets go. Docker gives a container 64 MB of `/dev/shm` unless it is start
   its user, and `shared_memory_root` refuses one that somebody else made. `Cache` takes an
   existing directory as it is, so keep a root out of `/tmp`.
 
-The directory is a [specified layout](docs/layout.md) with
-[fixtures](fixtures/layout-v1.json), so another language can read and write it.
+The directory is a [specified layout](https://github.com/bearing-research/recondo/blob/main/docs/layout.md) with
+[fixtures](https://github.com/bearing-research/recondo/blob/main/fixtures/layout-v1.json), so another language can read and write it.
 
 ## Development
 
