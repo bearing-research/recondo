@@ -754,6 +754,33 @@ def test_an_entry_another_process_evicted_is_not_reported(tmp_path: Path, key, m
     assert reports == []
 
 
+def test_room_another_process_made_does_not_stop_the_next_eviction(
+    tmp_path: Path, key, monkeypatch
+):
+    cache = Cache(tmp_path / "root", max_bytes=2**20, watermark=0.5)
+    for i in range(4):
+        cache.put_bytes(key(str(i)), b"x")
+        age(cache, key(str(i)), 1000 - i)
+
+    def full(self, data):
+        self.error = OSError(errno.ENOSPC, "No space left on device")
+        raise self.error
+
+    monkeypatch.setattr(recondo.core._File, "write", full)
+    remove = recondo.core._remove
+
+    def another_first(path: Path) -> int:
+        remove(path)
+        return remove(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(recondo.core, "_remove", another_first)
+        cache.put_bytes(key("new"), b"x")
+    assert [i for i in range(4) if cache.contains(key(str(i)))] == [2, 3]
+    cache.put_bytes(key("new"), b"x")
+    assert [i for i in range(4) if cache.contains(key(str(i)))] == [3]
+
+
 def test_what_on_evict_raises_comes_after_the_put(tmp_path: Path, key, monkeypatch):
     def on_evict(report: EvictionReport) -> None:
         raise RuntimeError("the metrics are down")
@@ -882,6 +909,28 @@ def test_only_a_platform_with_no_boot_id_flushes(tmp_path: Path, key, boot, monk
     assert cache.contains(key("a")), "nothing says that the machine went down"
     cache.put_bytes(key("b"), b"hello")
     assert placed_before == [False]
+
+
+def test_a_read_only_file_is_flushed_too(tmp_path: Path, key, boot):
+    boot(None)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    src.chmod(0o444)
+    cache.put_file(key("a"), src)
+    assert cache.contains(key("a"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows")
+def test_a_folder_with_the_read_only_attribute_is_a_root(tmp_path: Path, key):
+    root = tmp_path / "root"
+    root.mkdir()
+    root.chmod(0o555)
+    cache = Cache(root, max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    assert cache.contains(key("a"))
+    assert cache.delete(key("a"))
+    root.chmod(0o777)
 
 
 @pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="no boot id to read")

@@ -199,7 +199,9 @@ class Cache:
             pass
         else:
             _set_mode(self.root, mode)  # a mkdir's own is cut by the umask
-        self._mode = stat.S_IMODE(self.root.stat().st_mode)
+        # Windows shows a folder with the read-only attribute, which does not stop a write in
+        # it, as 555, and removes no file that has the attribute.
+        self._mode = stat.S_IMODE(self.root.stat().st_mode) | stat.S_IWUSR
         try:
             self._make_directory(self._version)
         except PermissionError:
@@ -401,9 +403,9 @@ class Cache:
             with _writing():
                 if kind == layout.ARROW and _check_file(temp, kind) is None:
                     raise ValueError("not a whole Arrow IPC stream")
-                _set_mode(temp, self._mode & 0o666)
                 if self._flushes:
                     _flush(temp)
+                _set_mode(temp, self._mode & 0o666)
                 info = temp.stat()
                 sidecar = layout.encode_sidecar(kind, info.st_size, info.st_mtime, attrs)
                 placed = self._place(temp, entry, key)
@@ -476,7 +478,7 @@ class Cache:
         """Remove the entries written first until at most *to_bytes* are used, by default
         what the watermark leaves. Pinned and just-written entries stay."""
         with self._evicting:
-            report = self._evict(self._target if to_bytes is None else to_bytes)
+            report, _ = self._evict(self._target if to_bytes is None else to_bytes)
         self._report(report)
         return report
 
@@ -512,8 +514,8 @@ class Cache:
         if time.monotonic() < self._next_walk or not self._evicting.acquire(blocking=False):
             return  # another thread's walk is this one's too
         try:
-            report = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
-            if report.size_bytes > self.max_bytes or (full and not report.evicted):
+            report, gone = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
+            if report.size_bytes > self.max_bytes or (full and not gone):
                 # What is left is pinned, in use or too young. Another walk before the
                 # young have aged would find the same, once for every put.
                 self._next_walk = time.monotonic() + max(self._grace, 1)
@@ -525,7 +527,11 @@ class Cache:
     def _target(self) -> int:
         return int(self.max_bytes * self._watermark)
 
-    def _evict(self, target: int, *, over: int = 0, full: bool = False) -> EvictionReport:
+    def _evict(
+        self, target: int, *, over: int = 0, full: bool = False
+    ) -> tuple[EvictionReport, int]:
+        """What this removed, and how many entries went, another process's evictions of what
+        this walk listed among them."""
         now = time.time()
 
         def last_used(entry: _Found) -> float:
@@ -536,7 +542,7 @@ class Cache:
         size = sum(e.size for e in entries)
         if full:
             target = min(target, int(size * self._watermark))
-        evicted = freed = 0
+        evicted = freed = gone = 0
         for entry in entries if size > over else ():
             if size <= target or last_used(entry) > now - self._grace:
                 break
@@ -546,13 +552,14 @@ class Cache:
             if not removed and entry.path.exists():
                 continue  # Windows keeps a file someone has open
             size -= entry.size
+            gone += 1
             if not removed:
                 continue  # another process's eviction got there first
             evicted += 1
             freed += entry.size
             self._count(entry.tenant, evictions=1, bytes_evicted=entry.size)
         self._end_walk(size)
-        return EvictionReport(evicted, freed, size)
+        return EvictionReport(evicted, freed, size), gone
 
     def entries(self) -> Generator[Entry]:
         """Every entry in the root, of every tenant and process, in no order. It reads each
@@ -735,7 +742,9 @@ class Cache:
 
 
 def _flush(path: Path) -> None:
-    # Windows flushes only through a descriptor that may write.
+    # Windows flushes only through a descriptor that may write, and put_file may have been
+    # given a read-only file.
+    _set_mode(path, 0o600)
     with open(path, "r+b") as file:
         os.fsync(file.fileno())
 

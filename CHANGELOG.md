@@ -8,6 +8,9 @@
 - What `on_evict` raises comes once the put is done; `put_file` could leave its source.
 - An entry that another process evicted first is no longer counted or reported as evicted
   here.
+- Room that another process made on a full disk no longer stops this one evicting for 10
+  seconds.
+- On Windows, entries under a folder with the read-only attribute can be removed again.
 - `Cache.clear` returns how many entries the system would not remove.
 - After an error, `get_arrow` and `get_table` close the file, which Windows would not
   delete while the error was alive. Their docstring no longer promises that damage in the
