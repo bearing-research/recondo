@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import tracemalloc
@@ -80,8 +79,8 @@ def test_a_reader_maps_the_file(cache: Cache, key):
 def test_a_mapped_table_outlives_its_entry(cache: Cache, key):
     put_arrow(cache, key("a"), pa.table({"x": range(100_000)}))
     table = get_table(cache, key("a"))
-    # Windows will not remove a file that is mapped, and eviction passes it over.
-    assert cache.delete(key("a")) == (os.name != "nt")
+    assert cache.delete(key("a"))
+    assert not cache.contains(key("a"))
     assert table["x"].to_pylist() == list(range(100_000))
 
 

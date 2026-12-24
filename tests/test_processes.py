@@ -154,8 +154,7 @@ def test_an_eviction_leaves_other_processes_mappings_good(root: Path, start: Sta
     assert reader.stdout.readline() == "mapped\n"
     cache = Cache(root, max_bytes=2**30, grace_seconds=0)
     time.sleep(0.05)
-    # Windows keeps a file that is mapped, and the eviction goes on without it.
-    assert cache.evict(to_bytes=0).evicted == (os.name != "nt")
+    assert cache.evict(to_bytes=0).evicted == 1
     reader.communicate("\n", timeout=60)
     assert reader.returncode == 0
 

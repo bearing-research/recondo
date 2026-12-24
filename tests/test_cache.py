@@ -263,6 +263,25 @@ def test_the_later_of_two_writers_stands(cache: Cache, key):
     assert cache.get_bytes(key("a")) == b"hello"
 
 
+def test_two_writers_and_a_reader_of_the_first(cache: Cache, key, caplog):
+    """Windows does not replace the file the reader has open, and neither writer fails."""
+    readers = []
+
+    def write(file):
+        cache.put_bytes(key("a"), b"hello")
+        path = cache.get_path(key("a"))
+        assert path is not None
+        readers.append(open(path, "rb"))
+        file.write(b"hello")
+
+    cache.put_stream(key("a"), write)
+    with readers[0] as reader:
+        assert reader.read() == b"hello"
+        assert cache.get_bytes(key("a")) == b"hello"
+    assert not caplog.records
+    assert len(files(cache)) == 2
+
+
 def test_where_a_file_in_use_cannot_be_replaced_the_earlier_stands(
     cache: Cache, key, tmp_path, monkeypatch, caplog
 ):
@@ -361,6 +380,22 @@ def test_pinned_and_new_entries_stay(tmp_path: Path, key):
     assert (report.evicted, cache.contains(key("old"))) == (1, False)
     assert cache.contains(key("pinned")) and cache.contains(key("new"))
     assert report.size_bytes == cache.size_bytes > 2000
+
+
+def test_an_eviction_under_a_reader(tmp_path: Path, key):
+    """The reader keeps its bytes: the file goes and its data stays, or on Windows, where
+    nothing removes a file Python has open, the entry does."""
+    cache = Cache(tmp_path / "root", max_bytes=10_000, grace_seconds=0)
+    cache.put_bytes(key("a"), b"hello")
+    age(cache, key("a"), 10)
+    path = cache.get_path(key("a"))
+    assert path is not None
+    with open(path, "rb") as reader:
+        assert cache.evict(to_bytes=0).evicted == (os.name != "nt")
+        assert cache.contains(key("a")) == (os.name == "nt")
+        assert reader.read() == b"hello"
+    cache.evict(to_bytes=0)
+    assert files(cache) == set()
 
 
 def test_an_entry_in_use_is_passed_over(tmp_path: Path, key, monkeypatch):
