@@ -496,9 +496,14 @@ class Cache:
 
     def clear(self) -> int:
         """Remove every entry, pinned ones too. How many are left: ones the system would not
-        remove, such as one in use on Windows."""
+        remove, such as one in use on Windows.
+
+        Raises:
+            OSError: a directory could not be listed. What the others held is removed.
+        """
+        unlisted: list[OSError] = []
         with self._evicting:
-            entries = list(self._begin_walk())
+            entries = list(self._begin_walk(unlisted))
             left = kept = 0
             for entry in entries:
                 stem = _stem_of(entry.path)
@@ -507,6 +512,8 @@ class Cache:
                 else:
                     left += entry.size
                     kept += 1
+            if unlisted:
+                raise unlisted[0]
             self._end_walk(left)
         return kept
 
@@ -581,34 +588,41 @@ class Cache:
                 attrs={} if sidecar is None else sidecar.attrs,
             )
 
-    def _begin_walk(self) -> Generator[_Found]:
+    def _begin_walk(self, unlisted: list[OSError] | None = None) -> Generator[_Found]:
         with self._lock:
             self._put_since_walk = 0
-        return self._walk()
+        return self._walk(unlisted)
 
     def _end_walk(self, size: int) -> None:
         with self._lock:
             # A put the walk also saw counts twice until the next one: early, never late.
             self._size = size + self._put_since_walk
 
-    def _walk(self) -> Generator[_Found]:
-        """Every entry, removing on the way what dead writers left."""
+    def _walk(self, unlisted: list[OSError] | None = None) -> Generator[_Found]:
+        """Every entry, removing on the way what dead writers left. Why a directory could not
+        be listed is added to *unlisted*, for a caller that may not miss an entry."""
         now = time.time()
-        for tenant in _subdirectories(self._version, _TENANT):
-            for outer in _subdirectories(tenant, _SHARD):
-                for shard in _subdirectories(outer, _SHARD):
-                    yield from self._walk_shard(shard, tenant.name, now)
+        errors = [] if unlisted is None else unlisted
+        for tenant in _subdirectories(self._version, _TENANT, errors):
+            for outer in _subdirectories(tenant, _SHARD, errors):
+                for shard in _subdirectories(outer, _SHARD, errors):
+                    yield from self._walk_shard(shard, tenant.name, now, errors)
 
-    def _walk_shard(self, shard: Path, tenant: str, now: float) -> Generator[_Found]:
+    def _walk_shard(
+        self, shard: Path, tenant: str, now: float, errors: list[OSError]
+    ) -> Generator[_Found]:
         files: dict[str, os.stat_result] = {}
         try:
             with os.scandir(shard) as listing:
                 for item in listing:
                     try:
                         files[item.name] = item.stat(follow_symlinks=False)
-                    except OSError:
+                    except FileNotFoundError:
                         continue  # gone since it was listed
-        except OSError:
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            errors.append(exc)
             return
         for name, info in files.items():
             stem, _, suffix = name.partition(".")
@@ -650,7 +664,8 @@ class Cache:
             ahead = time.time() + _CLOCK_SLACK_SECONDS
             dropped: list[_Found] = []
             last_minute: list[tuple[float, _Found]] = []
-            for entry in sorted(self._walk(), key=lambda e: e.mtime, reverse=True):
+            unlisted: list[OSError] = []
+            for entry in sorted(self._walk(unlisted), key=lambda e: e.mtime, reverse=True):
                 # No entry was put after its mtime, so the rest were all put earlier still.
                 if entry.mtime < newest - _UNFLUSHED_SECONDS:
                     break
@@ -664,6 +679,9 @@ class Cache:
             for entry in dropped:
                 _remove(entry.path)
             logger.info("The machine restarted: dropped %d entries put just before", len(dropped))
+            if unlisted:
+                logger.warning("Not all was checked, so the next open does: %s", unlisted[0])
+                return
         self._write_boot_id(boot_id)
 
     def _write_boot_id(self, boot_id: str) -> None:
@@ -753,6 +771,9 @@ class Cache:
 
 
 def _flush(path: Path) -> None:
+    # A failure makes the put a miss, on a volume that cannot flush too: the one errno that
+    # Windows documents, EBADF, does not tell that from a failing disk, whose damage nothing
+    # would notice later.
     # Windows flushes only through a descriptor that may write, and put_file may have been
     # given a read-only file.
     _set_mode(path, 0o600)
@@ -850,7 +871,7 @@ def _disk(size: int) -> int:
     return max(1, -(-size // _BLOCK)) * _BLOCK
 
 
-def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
+def _subdirectories(path: Path, name: re.Pattern[str], errors: list[OSError]) -> list[Path]:
     try:
         with os.scandir(path) as listing:
             return [
@@ -858,7 +879,10 @@ def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
                 for item in listing
                 if name.fullmatch(item.name) and item.is_dir(follow_symlinks=False)
             ]
-    except OSError:
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        errors.append(exc)
         return []
 
 

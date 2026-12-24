@@ -13,7 +13,10 @@
 - On Windows, entries under a folder with the read-only attribute can be removed again.
 - A root emptied while a cache is open notices the next restart of the machine again: its
   boot marker was not written back.
-- `Cache.clear` returns how many entries the system would not remove.
+- `Cache.clear` returns how many entries the system would not remove, and raises `OSError`
+  if it could not list a directory. It passed for an empty one.
+- If a directory cannot be listed when a root is opened after a restart, the next open looks
+  again for what the restart may have damaged.
 - After an error, `get_arrow` and `get_table` close the file, which Windows would not
   delete while the error was alive. Their docstring no longer promises that damage in the
   middle of an entry raises.

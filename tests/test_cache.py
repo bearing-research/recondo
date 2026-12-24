@@ -576,7 +576,7 @@ def test_a_burst_over_the_cap_does_not_walk_for_every_put(tmp_path: Path, key, m
     cache = Cache(tmp_path / "root", max_bytes=20 * SMALL)
     walks = []
     walk = Cache._walk
-    monkeypatch.setattr(Cache, "_walk", lambda self: walks.append(1) or walk(self))
+    monkeypatch.setattr(Cache, "_walk", lambda self, *args: walks.append(1) or walk(self, *args))
     for i in range(50):
         cache.put_bytes(key(str(i)), b"x" * 1000)
     # One for every tenth of the cap until it is full, and then none till they have aged.
@@ -678,6 +678,43 @@ def test_clear_says_how_many_it_could_not_remove(cache: Cache, key, monkeypatch)
     monkeypatch.setattr(Path, "unlink", refuse)
     assert cache.clear() == 1
     assert cache.contains(key("b")) and not cache.contains(key("a"))
+
+
+@pytest.fixture
+def unlistable(monkeypatch) -> Callable[[Path | None], None]:
+    """Makes one directory refuse to be listed, as each does when descriptors run out."""
+    scandir = os.scandir
+    refused: list[Path | None] = [None]
+
+    def refusing(path: Path):
+        if path == refused[0]:
+            raise OSError(errno.EMFILE, "too many open files")
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+
+    def refuse(path: Path | None) -> None:
+        refused[0] = path
+
+    return refuse
+
+
+@pytest.mark.parametrize("level", range(4))
+def test_clear_raises_when_it_could_not_look(cache: Cache, key, unlistable, level):
+    cache.put_bytes(key("a", "acme"), b"hello")
+    cache.put_bytes(key("b", "other"), b"hello")
+    path = cache.get_path(key("a", "acme"))
+    assert path is not None
+    size = cache.size_bytes
+    unlistable(path.parents[level])
+    with pytest.raises(OSError, match="too many open files"):
+        cache.clear()
+    assert cache.contains(key("a", "acme"))
+    assert cache.contains(key("b", "other")) == (level == 3), "the rest is removed"
+    assert cache.size_bytes == size, "never less than there is"
+    unlistable(None)
+    assert cache.clear() == 0
+    assert not cache.contains(key("a", "acme")) and cache.size_bytes == 0
 
 
 def test_stats_are_per_tenant(cache: Cache, key):
@@ -901,6 +938,21 @@ def test_a_root_that_was_emptied_still_notices_a_restart(tmp_path: Path, key, bo
     assert not Cache(root, max_bytes=2**20).contains(key("a"))
 
 
+def test_a_restart_is_looked_at_again_when_a_directory_could_not_be_listed(
+    tmp_path: Path, key, boot, unlistable
+):
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    cache.put_bytes(key("a"), b"hello")
+    path = cache.get_path(key("a"))
+    assert path is not None
+    boot("second")
+    unlistable(path.parent)
+    assert Cache(root, max_bytes=2**20).contains(key("a"))
+    unlistable(None)
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
 def test_only_a_platform_with_no_boot_id_flushes(tmp_path: Path, key, boot, monkeypatch):
     placed_before: list[bool] = []
     fsync = os.fsync
@@ -929,6 +981,18 @@ def test_a_read_only_file_is_flushed_too(tmp_path: Path, key, boot):
     src.chmod(0o444)
     cache.put_file(key("a"), src)
     assert cache.contains(key("a"))
+
+
+def test_what_could_not_be_flushed_is_not_cached(tmp_path: Path, key, boot, monkeypatch):
+    boot(None)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+
+    def refuse(fd: int) -> None:
+        raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(os, "fsync", refuse)
+    cache.put_bytes(key("a"), b"hello")
+    assert not cache.contains(key("a"))
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows")
