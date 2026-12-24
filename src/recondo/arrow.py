@@ -47,23 +47,50 @@ def encode_pyarrow(data: Any, file: Any) -> None:
             writer.write_batch(batch)
 
 
+def encode(data: Any, file: Any) -> None:
+    """The default: arro3 when it is installed, for its alignment, but for a schema with an
+    ordered dictionary, which arro3 reads as unordered, pyarrow when that is."""
+    if not _HAS_ARRO3:
+        encode_pyarrow(data, file)
+        return
+    if _HAS_PYARROW:
+        import pyarrow as pa
+
+        # Read once: what is left to encode is this reader's.
+        data = pa.RecordBatchReader.from_stream(data)
+        if any(_has_ordered_dictionary(field.type) for field in data.schema):
+            encode_pyarrow(data, file)
+            return
+    encode_arro3(data, file)
+
+
+def _has_ordered_dictionary(kind: Any) -> bool:
+    import pyarrow as pa
+
+    if isinstance(kind, pa.BaseExtensionType):
+        return _has_ordered_dictionary(kind.storage_type)
+    if pa.types.is_dictionary(kind):
+        return kind.ordered or _has_ordered_dictionary(kind.value_type)
+    return any(_has_ordered_dictionary(kind.field(i).type) for i in range(kind.num_fields))
+
+
 def put_arrow(
     cache: Cache,
     key: Key,
     data: Any,
     *,
     attrs: dict[str, Any] | None = None,
-    encoder: Encoder | None = None,
+    encoder: Encoder = encode,
 ) -> None:
     """Store *data* as :meth:`~recondo.Cache.put_stream` does, batch by batch.
 
     A stream that can be read once is consumed, or left unread when the entry is already
-    there.
+    there. arro3 keeps no dictionary's *ordered* flag, on a write or a read, so with it
+    alone an ordered categorical comes back unordered.
     """
     if not hasattr(data, "__arrow_c_stream__"):
         raise TypeError(f"{type(data).__name__} has no __arrow_c_stream__")
-    encode = encoder or (encode_arro3 if _HAS_ARRO3 else encode_pyarrow)
-    cache.put_stream(key, lambda file: encode(data, file), kind=ARROW, attrs=attrs)
+    cache.put_stream(key, lambda file: encoder(data, file), kind=ARROW, attrs=attrs)
 
 
 def get_arrow(cache: Cache, key: Key) -> Any:

@@ -116,8 +116,11 @@ def test_every_read_is_whole_while_others_write_and_evict(root: Path, start: Sta
     entries = [p for p in root.rglob("*") if p.suffix in (".arrowstream", ".bin")]
     assert entries
     assert cache.size_bytes == sum(
-        p.stat().st_size for p in root.rglob("*") if p.is_file() and p.name != "boot_id"
-    ) or any(not p.with_suffix(".meta.json").exists() for p in entries)
+        -(-p.stat().st_size // 4096) * 4096
+        for entry in entries
+        for p in (entry, entry.with_suffix(".meta.json"))
+        if p.exists()
+    )
     assert not caplog.records
 
 
@@ -157,6 +160,26 @@ def test_an_eviction_leaves_other_processes_mappings_good(root: Path, start: Sta
     assert cache.evict(to_bytes=0).evicted == 1
     reader.communicate("\n", timeout=60)
     assert reader.returncode == 0
+
+
+def test_many_processes_pass_the_cap_by_little(root: Path, start: Start):
+    """None of them puts as much as the cap, so none would see the others by itself."""
+    cap = 100 * 8192
+    code = """
+    cache = Cache(root, max_bytes=int(sys.argv[2]), grace_seconds=0)
+    print("open", flush=True)
+    sys.stdin.readline()
+    for i in range(90):
+        cache.put_bytes(Number(int(sys.argv[3]) + i), b"hello")
+    """
+    workers = [start(code, root, cap, 1000 * n) for n in range(4)]
+    for worker in workers:
+        assert worker.stdout is not None
+        assert worker.stdout.readline() == "open\n"
+    for worker in workers:
+        worker.communicate("\n", timeout=60)
+        assert worker.returncode == 0
+    assert Cache(root, max_bytes=cap).size_bytes <= cap * 1.5
 
 
 def test_a_writer_killed_midway_is_not_seen(root: Path, start: Start):

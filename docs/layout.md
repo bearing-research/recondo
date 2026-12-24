@@ -38,36 +38,44 @@ must produce.
 ## Writing
 
 6. Write the entry to a `.tmp` file in its own directory, then rename it onto its name.
-   Then the same for the sidecar. If the sidecar cannot be written, remove the entry.
+   Then the same for the sidecar. If the sidecar cannot be written, remove the entry. Give
+   a file that was written long ago the current mtime before it gets its `.tmp` name, or
+   rule 13 takes it for a dead writer's.
 7. An entry that is there and whole is not written again. Two writers may still race:
    both renames succeed and the last one stands. Where the system refuses to replace a file
    in use (Windows), the entry already there stands, and the put has succeeded.
-8. Nothing is fsynced. See rule 13.
+8. Nothing is fsynced. See rule 14.
+9. The root's mode and owner are the caller's choice, and what is in it is as open as it is:
+   directories take its mode, files the same without the execute bits. A writer that finds
+   no root does not make one.
 
 ## Reading
 
-9. Check an entry before handing it out, by its path as much as by its bytes: an
+10. Check an entry before handing it out, by its path as much as by its bytes: an
    `.arrowstream` by the two markers of rule 4, a `.bin` by its sidecar's `size_bytes`. One
    that fails is removed and is a miss. The check finds an empty, zeroed or truncated file,
    not damage in the middle of one.
-10. An entry with no sidecar, or a damaged one, is good. A sidecar with no entry is nothing.
-11. An entry's mtime says when it was last used, and orders eviction. A reader may set it
+11. An entry with no sidecar, or a damaged one, is good. A sidecar with no entry is nothing.
+12. An entry's mtime says when it was last used, and orders eviction. A reader may set it
     to now on a hit, at most once a minute, and ignores a refusal. (This package does not
     yet: its order is the order of the puts.)
 
 ## Removing
 
-12. Eviction removes entries in the order of their mtimes, skipping any with a `.pin` file
-    and any put in the last few seconds. Remove the entry, then its sidecar. A file the
-    system will not remove because it is in use is skipped. A `.tmp` file or a lone sidecar
-    over an hour old is a dead writer's, and is removed.
-13. On opening a root, compare `boot_id` with the machine's: on Linux
+13. Eviction removes entries in the order of their mtimes, any that are over a minute in
+    the future first (the clock was wrong), skipping any with a `.pin` file and any put in
+    the last few seconds. Remove the entry, then its sidecar. A file the system will not
+    remove because it is in use is skipped. A `.tmp` file or a lone sidecar over an hour old
+    is a dead writer's, and is removed.
+14. On opening a root, compare `boot_id` with the machine's: on Linux
     `/proc/sys/kernel/random/boot_id`, on macOS the sysctl `kern.bootsessionuuid`. If they
     differ, the machine went down since, and its last writes may be lost inside files that
     look whole. Take the newest `created_at` of any entry (its mtime where there is no
     sidecar), remove every entry created within 60 seconds of it, pinned or not, and only
-    then write the new id. With no `boot_id` file, only write it. Where the platform has no
-    boot id, skip this rule.
+    then write the new id. An entry created over a minute in the future does not count as the
+    newest, and is removed too. With no `boot_id` file, only write it; one with anything else
+    in it differs, and one that cannot be read is left for the next open. Where the platform
+    has no boot id, skip this rule.
 
 ## Versions
 

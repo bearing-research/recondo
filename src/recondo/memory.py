@@ -53,6 +53,8 @@ def shared_memory_root(
             root.mkdir(mode=mode)
         except FileExistsError:
             pass
+        else:
+            root.chmod(mode)  # a mkdir's own is cut by the umask
     _check_ours(root, owner, mode)
     return root
 

@@ -14,6 +14,7 @@ from recondo import Cache, layout
 from recondo.arrow import encode_arro3, encode_pyarrow, get_arrow, get_table, put_arrow
 
 ENCODERS = [encode_arro3, encode_pyarrow]
+ORDERED = pa.DictionaryArray.from_arrays([0, 1, 0], ["low", "high"], ordered=True)
 
 TABLES = {
     "plain": pa.table({"id": range(1000), "x": [i / 7 for i in range(1000)]}),
@@ -41,6 +42,28 @@ def test_either_library_reads_what_either_wrote(cache, key, monkeypatch, encoder
     copy = get_table(cache, key("a"))
     assert type(copy).__module__.startswith("arro3")
     assert pa.table(copy).equals(table, check_metadata=True)
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        ORDERED,
+        pa.StructArray.from_arrays([ORDERED], ["x"]),
+        pa.ListArray.from_arrays([0, 1, 3], ORDERED),
+        pa.MapArray.from_arrays([0, 1, 3], ["a", "b", "c"], ORDERED),
+    ],
+    ids=["column", "in a struct", "in a list", "in a map"],
+)
+def test_an_ordered_dictionary_stays_ordered(cache: Cache, key, column):
+    table = pa.table({"x": column})
+    put_arrow(cache, key("a"), table)
+    assert get_table(cache, key("a")).schema.equals(table.schema)
+
+
+def test_the_default_encoder_aligns_to_64_bytes(cache: Cache, key):
+    put_arrow(cache, key("a"), TABLES["plain"])
+    put_arrow(cache, key("b"), TABLES["plain"], encoder=encode_arro3)
+    assert cache.get_bytes(key("a")) == cache.get_bytes(key("b"))
 
 
 @pytest.mark.parametrize("encoder", ENCODERS)
@@ -123,7 +146,7 @@ def test_a_source_that_fails_midway_raises_and_stores_nothing(cache: Cache, key,
 @pytest.mark.parametrize("encoder", ENCODERS)
 def test_a_full_disk_is_a_miss(cache: Cache, key, monkeypatch, caplog, encoder):
     file = recondo.core._File
-    monkeypatch.setattr(recondo.core, "_File", lambda *_: file("/dev/full", "w"))
+    monkeypatch.setattr(recondo.core, "_File", lambda *_: file(Path("/dev/full"), "w", 2**30))
     put_arrow(cache, key("a"), pa.table({"x": range(1_000_000)}), encoder=encoder)
     assert "No space left" in caplog.text
 

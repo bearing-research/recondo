@@ -16,6 +16,7 @@ pip install "recondo[pyarrow]"  # writes them, and maps them without a copy
 ```python
 import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 
 import pyarrow as pa
 
@@ -34,7 +35,7 @@ class Scan:
         return hashlib.sha256(repr(self).encode()).hexdigest()
 
 
-cache = Cache("/tmp/recondo-example", max_bytes=10 * 2**30)
+cache = Cache(Path.home() / ".cache" / "my-app", max_bytes=10 * 2**30)
 key = Scan("acme", "s3://lake/events/part-0.parquet", 0)
 
 put_arrow(cache, key, pa.table({"id": [1, 2, 3]}))
@@ -66,10 +67,13 @@ of them lets go. Docker gives a container 64 MB of `/dev/shm` unless it is start
 - **An entry appears whole or not at all**, by a rename. A put the disk refuses is logged
   and is a miss later; it does not raise.
 - **It may forget anything.** Entries are evicted oldest first when the root passes
-  `max_bytes`. Nothing is fsynced: the first open after the machine went down drops what
+  `max_bytes`, or when the disk is full. The cap is a soft one: what was put in the last
+  few seconds stays, and each process looks at the others' puts only once for every tenth
+  of the cap it puts itself. Nothing is fsynced: the first open after the machine went down drops what
   was put in the minute before. Keep what you cannot recompute somewhere else.
 - **Whoever can write to a root decides what its readers get.** A root is made private to
-  its user, and `shared_memory_root` refuses one that somebody else made.
+  its user, and `shared_memory_root` refuses one that somebody else made. `Cache` takes an
+  existing directory as it is, so keep a root out of `/tmp`.
 
 The directory is a [specified layout](docs/layout.md) with
 [fixtures](fixtures/layout-v1.json), so another language can read and write it.

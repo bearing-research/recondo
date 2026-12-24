@@ -4,6 +4,8 @@ import errno
 import json
 import logging
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -15,6 +17,9 @@ import pytest
 
 import recondo.core
 from recondo import Cache, Stats
+
+# What the smallest entry takes: a block for it, and one for its sidecar.
+SMALL = 2 * 4096
 
 posix = pytest.mark.skipif(os.name == "nt", reason="POSIX")
 
@@ -139,6 +144,49 @@ def test_put_file_copies_from_another_filesystem(cache: Cache, key, tmp_path: Pa
     assert not src.exists()
 
 
+def test_a_walk_during_put_file_leaves_an_old_file_alone(
+    cache: Cache, key, tmp_path: Path, monkeypatch
+):
+    """Under its temp name it must not look like what a dead writer left."""
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    os.utime(src, (1, 1))
+    replace = os.replace
+
+    def then_walk(a, b):
+        replace(a, b)
+        cache.evict()
+
+    monkeypatch.setattr(os, "replace", then_walk)
+    cache.put_file(key("a"), src)
+    assert cache.get_bytes(key("a")) == b"hello"
+
+
+def test_a_file_that_cannot_be_removed_is_copied(
+    cache: Cache, key, tmp_path: Path, monkeypatch, caplog
+):
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    unlink, replace = Path.unlink, os.replace
+
+    def refuse(self, missing_ok=False):
+        if self == src:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        unlink(self, missing_ok)
+
+    def refuse_replace(a, b):
+        if Path(a) == src:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        replace(a, b)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    monkeypatch.setattr(os, "replace", refuse_replace)
+    cache.put_file(key("a"), src)
+    assert cache.get_bytes(key("a")) == b"hello"
+    assert src.exists()
+    assert "could not be removed" in caplog.text
+
+
 @posix
 def test_put_file_refuses_a_link(cache: Cache, key, tmp_path: Path):
     (tmp_path / "real").write_bytes(b"hello")
@@ -179,7 +227,7 @@ def test_a_put_the_disk_refuses_is_a_miss(cache, key, tmp_path, monkeypatch, cap
 @pytest.mark.skipif(not Path("/dev/full").exists(), reason="needs /dev/full")
 def test_a_full_disk_is_a_miss_whatever_the_encoder_raises(cache, key, monkeypatch, caplog):
     file = recondo.core._File
-    monkeypatch.setattr(recondo.core, "_File", lambda *_: file("/dev/full", "w"))
+    monkeypatch.setattr(recondo.core, "_File", lambda *_: file(Path("/dev/full"), "w", 2**30))
 
     def rust(file):
         try:
@@ -203,16 +251,31 @@ def test_what_the_caller_raises_is_the_callers(cache: Cache, key):
 
 
 def test_an_entry_over_the_cap_is_not_stored(tmp_path: Path, key, caplog):
-    cache = Cache(tmp_path / "root", max_bytes=1000)
+    cap = 10 * 4096
+    cache = Cache(tmp_path / "root", max_bytes=cap, watermark=1, grace_seconds=0)
     cache.put_bytes(key("small"), b"x")
-    cache.put_bytes(key("large"), b"x" * 1001)
+    age(cache, key("small"), 10)
+    large = b"x" * (cap - 4095)
+    cache.put_bytes(key("large"), large)
     src = tmp_path / "src"
-    src.write_bytes(b"x" * 1001)
+    src.write_bytes(large)
     cache.put_file(key("large"), src)
     assert src.exists()
     assert not cache.contains(key("large"))
     assert cache.contains(key("small")), "it did not push out what was there"
-    assert "over the cap" in caplog.text
+    assert caplog.text.count("larger than the whole cache") == 2
+
+    written = []
+
+    def endless(file):
+        while True:
+            file.write(b"x" * 10_000)
+            written.append(10_000)
+
+    cache.put_stream(key("large"), endless)
+    assert sum(written) <= cap, "it was stopped, not written and then refused"
+    cache.put_bytes(key("fits"), large[:-1])
+    assert cache.contains(key("fits"))
 
 
 class Killed(BaseException):
@@ -305,6 +368,36 @@ def test_where_a_file_in_use_cannot_be_replaced_the_earlier_stands(
     assert cache.stats().bytes_written == 5, "counted once"
 
 
+def test_a_damaged_entry_in_use_is_not_taken_for_a_stored_one(
+    cache: Cache, key, tmp_path, monkeypatch, caplog
+):
+    """Windows, when a reader has it open: it can be neither removed nor replaced."""
+    cache.put_bytes(key("a"), b"hello")
+    entry = cache.get_path(key("a"))
+    assert entry is not None
+    entry.write_bytes(b"hell")
+    src = tmp_path / "src"
+    src.write_bytes(b"hello")
+    unlink, replace = Path.unlink, os.replace
+
+    def busy_unlink(self, missing_ok=False):
+        if self == entry:
+            raise PermissionError(errno.EACCES, "The process cannot access the file")
+        unlink(self, missing_ok)
+
+    def busy_replace(a, b):
+        if Path(b) == entry:
+            raise PermissionError(errno.EACCES, "Access is denied")
+        replace(a, b)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", busy_unlink)
+        patch.setattr(os, "replace", busy_replace)
+        cache.put_file(key("a"), src)
+    assert src.read_bytes() == b"hello"
+    assert "Not cached" in caplog.text
+
+
 # One computation
 
 
@@ -342,6 +435,32 @@ def test_an_entry_stored_since_the_miss_is_not_computed(cache: Cache, key, monke
     assert cache.get_or_compute(key("a"), lambda: pytest.fail("computed")) == b"hello"
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.filterwarnings("ignore:.*fork:DeprecationWarning")
+def test_a_forked_child_does_not_wait_for_its_parents_threads(cache: Cache, key):
+    computing, release = threading.Event(), threading.Event()
+
+    def compute() -> bytes:
+        computing.set()
+        assert release.wait(30)
+        return b"hello"
+
+    thread = threading.Thread(target=cache.get_or_compute, args=(key("a"), compute))
+    thread.start()
+    assert computing.wait(30)
+    with cache._lock, cache._evicting:
+        child = os.fork()
+        if child == 0:
+            signal.alarm(10)  # kills it, should it wait
+            same = cache.get_or_compute(key("a"), lambda: b"hello") == b"hello"
+            cache.evict()
+            os._exit(0 if same else 1)
+        status = os.waitpid(child, 0)[1]
+    release.set()
+    thread.join()
+    assert status == 0
+
+
 def test_a_failed_computation_is_not_remembered(cache: Cache, key):
     def fail() -> bytes:
         raise KeyError("no")
@@ -355,21 +474,21 @@ def test_a_failed_computation_is_not_remembered(cache: Cache, key):
 
 
 def test_the_oldest_go_first_down_to_the_watermark(tmp_path: Path, key):
-    cache = Cache(tmp_path / "root", max_bytes=10_000, watermark=0.5)
+    cache = Cache(tmp_path / "root", max_bytes=8 * SMALL, watermark=0.5)
     for i in range(8):
         cache.put_bytes(key(str(i)), b"x" * 1000)
         age(cache, key(str(i)), 1000 - i)
     assert cache.stats().evictions == 0
+    assert cache.size_bytes == cache.max_bytes
     cache.put_bytes(key("8"), b"x" * 1000)
-    cache.put_bytes(key("9"), b"x" * 1000)
-    kept = [i for i in range(10) if cache.contains(key(str(i)))]
-    assert kept == [6, 7, 8, 9]
-    assert cache.size_bytes == sum(p.stat().st_size for p in cache.root.rglob("*.*")) <= 5000
-    assert cache.stats().evictions == 6
+    kept = [i for i in range(9) if cache.contains(key(str(i)))]
+    assert kept == [5, 6, 7, 8]
+    assert cache.evict().size_bytes == cache.size_bytes == 4 * SMALL
+    assert cache.stats().evictions == 5
 
 
 def test_pinned_and_new_entries_stay(tmp_path: Path, key):
-    cache = Cache(tmp_path / "root", max_bytes=10_000)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
     for name, seconds in (("pinned", 900), ("old", 800), ("new", 0)):
         cache.put_bytes(key(name), b"x" * 1000)
         age(cache, key(name), seconds)
@@ -379,13 +498,13 @@ def test_pinned_and_new_entries_stay(tmp_path: Path, key):
     report = cache.evict(to_bytes=0)
     assert (report.evicted, cache.contains(key("old"))) == (1, False)
     assert cache.contains(key("pinned")) and cache.contains(key("new"))
-    assert report.size_bytes == cache.size_bytes > 2000
+    assert report.size_bytes == cache.size_bytes == 2 * SMALL
 
 
 def test_an_eviction_under_a_reader(tmp_path: Path, key):
     """The reader keeps its bytes: the file goes and its data stays, or on Windows, where
     nothing removes a file Python has open, the entry does."""
-    cache = Cache(tmp_path / "root", max_bytes=10_000, grace_seconds=0)
+    cache = Cache(tmp_path / "root", max_bytes=2**20, grace_seconds=0)
     cache.put_bytes(key("a"), b"hello")
     age(cache, key("a"), 10)
     path = cache.get_path(key("a"))
@@ -400,7 +519,7 @@ def test_an_eviction_under_a_reader(tmp_path: Path, key):
 
 def test_an_entry_in_use_is_passed_over(tmp_path: Path, key, monkeypatch):
     """Windows, when a reader has it open."""
-    cache = Cache(tmp_path / "root", max_bytes=10_000)
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
     for i in range(3):
         cache.put_bytes(key(str(i)), b"x" * 1000)
         age(cache, key(str(i)), 1000 - i)
@@ -423,14 +542,60 @@ def test_an_entry_in_use_is_passed_over(tmp_path: Path, key, monkeypatch):
 
 
 def test_a_burst_over_the_cap_does_not_walk_for_every_put(tmp_path: Path, key, monkeypatch):
-    cache = Cache(tmp_path / "root", max_bytes=5000)
+    cache = Cache(tmp_path / "root", max_bytes=20 * SMALL)
     walks = []
     walk = Cache._walk
     monkeypatch.setattr(Cache, "_walk", lambda self: walks.append(1) or walk(self))
     for i in range(50):
         cache.put_bytes(key(str(i)), b"x" * 1000)
-    assert len(walks) == 1
+    # One for every tenth of the cap until it is full, and then none till they have aged.
+    assert len(walks) <= 10
     assert all(cache.contains(key(str(i))) for i in range(50))
+
+
+def test_a_full_filesystem_makes_room_for_the_next_put(tmp_path: Path, key, monkeypatch):
+    """The cap is not reached: something else has the rest of the disk."""
+    cache = Cache(tmp_path / "root", max_bytes=2**20, watermark=0.5)
+    for i in range(4):
+        cache.put_bytes(key(str(i)), b"x")
+        age(cache, key(str(i)), 1000 - i)
+    write = recondo.core._File.write
+
+    def full(self, data):
+        if cache.stats().evictions == 0:
+            self.error = OSError(errno.ENOSPC, "No space left on device")
+            raise self.error
+        return write(self, data)
+
+    monkeypatch.setattr(recondo.core._File, "write", full)
+    cache.put_bytes(key("new"), b"x")
+    assert not cache.contains(key("new"))
+    assert [i for i in range(4) if cache.contains(key(str(i)))] == [2, 3]
+    cache.put_bytes(key("new"), b"x")
+    assert cache.contains(key("new"))
+
+
+def test_removing_what_others_put_does_not_lower_the_count(tmp_path: Path, key):
+    ours = Cache(tmp_path / "root", max_bytes=10 * SMALL, grace_seconds=0)
+    theirs = Cache(tmp_path / "root", max_bytes=2**30)
+    for i in range(30):
+        theirs.put_bytes(key(str(i)), b"x")
+        assert ours.delete(key(str(i)))
+    assert ours.size_bytes == 0
+    for i in range(30):
+        theirs.put_bytes(key(str(i)), b"x")
+    ours.put_bytes(key("a"), b"x")
+    ours.put_bytes(key("b"), b"x")
+    assert ours.size_bytes <= 10 * SMALL, "it has seen what they put"
+
+
+def test_an_entry_from_a_clock_that_was_ahead_goes_first(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name, seconds in (("ahead", -86400), ("old", 1000)):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), seconds)
+    cache.evict(to_bytes=SMALL)
+    assert not cache.contains(key("ahead")) and cache.contains(key("old"))
 
 
 def test_a_new_instance_counts_what_is_there(cache: Cache, key):
@@ -514,6 +679,45 @@ def test_a_restart_drops_the_last_minute_before_it(tmp_path: Path, key, boot):
     assert [n for n in names if reopened.contains(key(n))] == ["flushed", "read"], "only once"
 
 
+@pytest.mark.parametrize("marker", [b"\xff\xfe\x80", b"", b"\0" * 36])
+def test_a_marker_the_crash_damaged_is_from_another_boot(tmp_path: Path, key, boot, marker):
+    root = tmp_path / "root"
+    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
+    (root / "v1" / "boot_id").write_bytes(marker)
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+    assert (root / "v1" / "boot_id").read_text() == "first"
+
+
+def test_a_marker_that_cannot_be_read_now_is_kept_for_the_next_open(
+    tmp_path: Path, key, boot, monkeypatch, caplog
+):
+    root = tmp_path / "root"
+    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
+    boot("second")
+
+    def refuse(self, *args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", refuse)
+        Cache(root, max_bytes=2**20)
+    assert "could not be read" in caplog.text
+    assert not Cache(root, max_bytes=2**20).contains(key("a"))
+
+
+def test_a_restart_after_the_clock_was_ahead(tmp_path: Path, key, boot):
+    """Its times say nothing of when the last minute was, and hide nothing of it."""
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    for name, seconds in (("ahead", -86400), ("last", 1000), ("flushed", 1100)):
+        cache.put_bytes(key(name), b"hello")
+        age(cache, key(name), seconds)
+    boot("second")
+    reopened = Cache(root, max_bytes=2**20)
+    kept = [n for n in ("ahead", "last", "flushed") if reopened.contains(key(n))]
+    assert kept == ["flushed"]
+
+
 def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot):
     root = tmp_path / "root"
     cache = Cache(root, max_bytes=2**20)
@@ -552,14 +756,57 @@ def test_the_boot_id_is_the_machines():
 
 @posix
 def test_the_root_is_private_and_an_existing_one_is_left_alone(tmp_path: Path):
-    Cache(tmp_path / "new", max_bytes=1)
+    Cache(tmp_path / "new", max_bytes=SMALL)
     assert (tmp_path / "new").stat().st_mode & 0o777 == 0o700
     (tmp_path / "shared").mkdir(mode=0o755)
-    Cache(tmp_path / "shared", max_bytes=1)
+    Cache(tmp_path / "shared", max_bytes=SMALL)
     assert (tmp_path / "shared").stat().st_mode & 0o777 == 0o755
 
 
-@pytest.mark.parametrize("bad", [{"max_bytes": 0}, {"max_bytes": 1, "watermark": 0}])
+@posix
+@pytest.mark.parametrize(("mode", "umask"), [(0o770, 0o077), (0o750, 0o022), (0o700, 0o000)])
+def test_what_is_in_a_root_is_as_open_as_it_is(tmp_path: Path, key, mode: int, umask: int):
+    before = os.umask(umask)
+    try:
+        cache = Cache(tmp_path / "root", max_bytes=2**20, mode=mode)
+        cache.put_bytes(key("a"), b"hello")
+        src = tmp_path / "src"
+        src.write_bytes(b"hello")
+        src.chmod(0o600)
+        cache.put_file(key("b"), src)
+    finally:
+        os.umask(before)
+    for path in [cache.root, *cache.root.rglob("*")]:
+        expected = mode if path.is_dir() else mode & 0o666
+        assert path.stat().st_mode & 0o777 == expected, path
+
+
+def test_a_root_that_was_removed_is_not_made_again(cache: Cache, key, caplog):
+    """It would have neither the mode nor the owner that were checked."""
+    shutil.rmtree(cache.root)
+    cache.put_bytes(key("a"), b"hello")
+    assert not cache.root.exists()
+    assert "Not cached" in caplog.text
+
+
+def test_a_root_its_reader_may_not_write_to_is_empty_until_its_owner_opens_it(
+    tmp_path: Path, key, monkeypatch
+):
+    root = tmp_path / "root"
+    root.mkdir()
+
+    def refuse(self, *args, **kwargs):
+        raise FileExistsError if self.exists() else PermissionError(errno.EACCES, "denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "mkdir", refuse)
+        reader = Cache(root, max_bytes=2**20)
+    assert reader.get_bytes(key("a")) is None
+    Cache(root, max_bytes=2**20).put_bytes(key("a"), b"hello")
+    assert reader.get_bytes(key("a")) == b"hello"
+
+
+@pytest.mark.parametrize("bad", [{"max_bytes": 8191}, {"max_bytes": 2**20, "watermark": 0}])
 def test_a_cache_that_could_hold_nothing_is_refused(tmp_path: Path, bad: dict):
     with pytest.raises(ValueError):
         Cache(tmp_path, **bad)

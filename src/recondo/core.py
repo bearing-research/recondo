@@ -18,6 +18,7 @@ import shutil
 import stat
 import threading
 import time
+import weakref
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -35,6 +36,13 @@ logger = logging.getLogger(__name__)
 _UNFLUSHED_SECONDS = 60
 # A temp file this old is a dead writer's.
 _DEAD_TEMP_SECONDS = 3600
+# What a filesystem allots by. The smallest entry takes one of these, and its sidecar
+# another, whatever their length.
+_BLOCK = 4096
+# A time further ahead than this was taken from a clock that has been set back since.
+_CLOCK_SLACK_SECONDS = 60
+_TOO_LARGE = "larger than the whole cache may be"
+_NO_SPACE = (errno.ENOSPC, errno.EDQUOT)
 
 _SHARD = re.compile(r"[0-9a-f]{2}")
 _TENANT = re.compile(r"[0-9a-f]{8}")
@@ -68,7 +76,7 @@ class Stats:
 class EvictionReport:
     evicted: int
     bytes_evicted: int
-    # What is left in the root, sidecars included.
+    # What is left in the root, as ``Cache.size_bytes`` counts it.
     size_bytes: int
 
 
@@ -77,7 +85,7 @@ class _Entry:
     path: Path
     tenant: str
     mtime: float
-    # The entry's and its sidecar's.
+    # The disk its file and its sidecar take.
     size: int
     pinned: bool
 
@@ -85,6 +93,10 @@ class _Entry:
 class _WriteFailed(Exception):
     """The disk refused a write, so the put is a miss. What the caller's own code raises,
     an ``OSError`` included, is not this and reaches the caller."""
+
+    def __init__(self, error: OSError):
+        super().__init__(error)
+        self.error = error
 
 
 @contextmanager
@@ -96,12 +108,19 @@ def _writing() -> Generator[None]:
 
 
 class _File(io.FileIO):
-    """Remembers a refused write, which an encoder may raise as an error of its own."""
+    """Remembers a refused write, which an encoder may raise as an error of its own, and
+    refuses one past *limit* itself, before the disk is full of what cannot be stored."""
 
-    error: OSError | None = None
+    def __init__(self, path: Path, mode: str, limit: int):
+        super().__init__(path, mode)
+        self._left = limit
+        self.error: OSError | None = None
 
     def write(self, data: Any) -> int:
         try:
+            self._left -= memoryview(data).nbytes
+            if self._left < 0:
+                raise OSError(errno.EFBIG, _TOO_LARGE)
             return super().write(data)
         except OSError as exc:
             self.error = exc
@@ -113,13 +132,15 @@ class Cache:
 
     Any number of processes may open one *root*. It is made with *mode* if missing, and
     neither its mode nor its owner is changed if not; whoever can write to it decides what
-    every reader gets, so share a root only with processes that may.
+    every reader gets, so share a root only with processes that may. What is put in it is
+    open to whom the root is. If it is removed while this is open, puts are misses.
 
     A put that takes the root over *max_bytes* evicts the entries written first until
-    *watermark* of it is used. An entry younger than *grace_seconds* stays, since whoever
-    put it may be about to read it, so a burst can pass the cap by what it wrote in that
-    time. Use a lower watermark for a root in memory. Another process's puts are counted
-    at the next eviction.
+    *watermark* of it is used, and one the filesystem has no room for makes room for the
+    next. An entry younger than *grace_seconds* stays, since whoever put it may be about to
+    read it, so a burst can pass the cap by what it wrote in that time. Use a lower
+    watermark for a root in memory. Each process looks at what the others put once for
+    every tenth of the cap it puts itself, so each can pass the cap by that much too.
 
     Nothing is fsynced. The first open after the machine went down drops what was put in
     the last minute before that.
@@ -134,30 +155,47 @@ class Cache:
         grace_seconds: float = 10,
         mode: int = 0o700,
     ):
-        if max_bytes <= 0:
-            raise ValueError("max_bytes must be positive")
+        if max_bytes < 2 * _BLOCK:
+            raise ValueError(f"max_bytes must be at least {2 * _BLOCK}, one entry's room")
         if not 0 < watermark <= 1:
             raise ValueError("watermark must be over 0 and at most 1")
         self.root = Path(root)
         self.max_bytes = max_bytes
-        self._target = int(max_bytes * watermark)
+        self._watermark = watermark
+        # Of an entry, beside its sidecar.
+        self._largest = max_bytes // _BLOCK * _BLOCK - _BLOCK
         self._grace = grace_seconds
         self._version = self.root / layout.VERSION_DIR
 
-        # Guards every counter below, and is never held over I/O.
-        self._lock = threading.Lock()
         self._counts: dict[str, dict[str, int]] = {}
         self._size = 0
-        self._put_during_walk = 0
-        self._next_eviction = 0.0
+        self._put_since_walk = 0
+        self._next_walk = 0.0
+        self._start()
+
+        try:
+            self.root.mkdir(parents=True, mode=mode)
+        except FileExistsError:
+            pass
+        else:
+            _set_mode(self.root, mode)  # a mkdir's own is cut by the umask
+        self._mode = stat.S_IMODE(self.root.stat().st_mode)
+        try:
+            self._make_directory(self._version)
+        except PermissionError:
+            pass  # another user's, who has not opened it yet: empty until they do
+        self._drop_unflushed()
+        self._size = sum(e.size for e in self._walk())
+        _open_caches.add(self)
+
+    def _start(self) -> None:
+        """What a new process must have of its own. A fork copies a lock another thread
+        held, and the promise of a computation that is not running in the child."""
+        # Guards every counter, and is never held over I/O.
+        self._lock = threading.Lock()
         self._flights: dict[Path, Future[bytes]] = {}
         # Held over a walk: one at a time.
         self._evicting = threading.Lock()
-
-        self.root.mkdir(parents=True, exist_ok=True, mode=mode)
-        self._version.mkdir(exist_ok=True)
-        self._drop_unflushed()
-        self._size = sum(e.size for e in self._walk())
 
     # Reading
 
@@ -233,8 +271,8 @@ class Cache:
     ) -> None:
         """Store *data*. An entry already there is kept: its bytes are these.
 
-        A put the disk refuses is logged and leaves a miss; it never raises. Nor is an
-        entry over *max_bytes* stored. *attrs* is JSON for people to read in the sidecar.
+        A put the disk refuses is logged and leaves a miss; it never raises. So is an entry
+        larger than *max_bytes*. *attrs* is JSON for people to read in the sidecar.
 
         Raises:
             ValueError: *kind* is ``arrowstream`` and *data* is not a whole IPC stream, or
@@ -256,7 +294,7 @@ class Cache:
 
         def fill(temp: Path) -> None:
             with _writing():
-                raw = _File(temp, "x")
+                raw = _File(temp, "x", self._largest)
             try:
                 with io.BufferedWriter(raw) as file:
                     write(file)
@@ -278,33 +316,39 @@ class Cache:
     ) -> None:
         """:meth:`put_bytes` of the file *src*, which is handed over: renamed into place
         when it is on the root's filesystem, copied and removed when not. It is left where
-        it was only if the put failed.
+        it was if the put failed, or if it was copied and cannot be removed.
 
         Raises:
             ValueError: *src* is not a regular file (a link is not), or as
                 :meth:`put_bytes`.
         """
         src = Path(src)
-        if not stat.S_ISREG(src.lstat().st_mode):
+        info = src.lstat()
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"not a regular file: {src}")
 
         def fill(temp: Path) -> None:
             with _writing():
+                if info.st_size > self._largest:
+                    raise OSError(errno.EFBIG, _TOO_LARGE)
                 try:
+                    # The entry is put now, whenever its file was written; and an old temp
+                    # file is a dead writer's to any walk, so this is before the rename.
+                    os.utime(src)
                     os.replace(src, temp)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
+                except OSError:
+                    # On another filesystem, or not ours to change.
                     shutil.copyfile(src, temp)
-                # A rename keeps the time the file was written, and the entry is put now.
-                os.utime(temp)
 
         def give_back(temp: Path) -> None:
             if temp.exists() and not src.exists():
                 os.replace(temp, src)
 
         if self._put(key, fill, kind, attrs, undo=give_back):
-            src.unlink(missing_ok=True)
+            try:
+                src.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Cached, but %s could not be removed: %s", src, exc)
 
     def _put(
         self,
@@ -326,18 +370,17 @@ class Cache:
         temp = _with_suffix(stem, f".{secrets.token_hex(8)}{layout.TEMP_SUFFIX}")
         try:
             with _writing():
-                stem.parent.mkdir(parents=True, exist_ok=True)
+                # Not the root: made again here it would have neither its mode nor its owner.
+                for directory in reversed(stem.relative_to(self.root).parents[:-1]):
+                    self._make_directory(self.root / directory)
             fill(temp)
             with _writing():
                 if kind == layout.ARROW and _check_file(temp, kind) is None:
                     raise ValueError("not a whole Arrow IPC stream")
+                _set_mode(temp, self._mode & 0o666)
                 info = temp.stat()
                 sidecar = layout.encode_sidecar(kind, info.st_size, info.st_mtime, attrs)
-                size = info.st_size + len(sidecar)
-                if size > self.max_bytes:
-                    logger.warning("Not cached: %s is %d bytes, over the cap", stem.name, size)
-                    return False
-                placed = _place(temp, entry)
+                placed = self._place(temp, entry, key)
                 if placed:
                     try:
                         self._write_sidecar(stem, sidecar)
@@ -347,22 +390,49 @@ class Cache:
                         raise
         except _WriteFailed as exc:
             logger.warning("Not cached: %s could not be written: %s", stem.name, exc)
+            if exc.error.errno in _NO_SPACE:
+                self._evict_if_due(full=True)
             return False
         finally:
             if undo is not None:
                 undo(temp)
             _unlink(temp)
         if placed:
-            self._count_put(key, info.st_size, size)
+            self._count_put(key, info.st_size, _disk(info.st_size) + _disk(len(sidecar)))
+        return True
+
+    def _place(self, temp: Path, entry: Path, key: Key) -> bool:
+        """Rename *temp* onto *entry*. ``False`` when another writer's is there and in use,
+        which Windows does not let be replaced: its bytes are the same."""
+        try:
+            os.replace(temp, entry)
+        except PermissionError:
+            if self._find(key) is None:
+                raise  # nothing is there, or a damaged entry that is in use
+            return False
         return True
 
     def _write_sidecar(self, stem: Path, sidecar: bytes) -> None:
         temp = _with_suffix(stem, f".{secrets.token_hex(8)}{layout.TEMP_SUFFIX}")
         try:
             temp.write_bytes(sidecar)
-            _place(temp, _with_suffix(stem, layout.SIDECAR_SUFFIX))
+            _set_mode(temp, self._mode & 0o666)
+            path = _with_suffix(stem, layout.SIDECAR_SUFFIX)
+            try:
+                os.replace(temp, path)
+            except PermissionError:
+                if not path.exists():
+                    raise
+                # Windows, when a reader has the last one open: it says the same.
         finally:
             _unlink(temp)
+
+    def _make_directory(self, path: Path) -> None:
+        try:
+            path.mkdir()
+        except FileExistsError:
+            return
+        _set_mode(path, self._mode)
 
     # Removing
 
@@ -373,8 +443,7 @@ class Cache:
         for kind in layout.KINDS:
             removed += _remove(_with_suffix(stem, f".{kind}"))
         _unlink(_with_suffix(stem, layout.PIN_SUFFIX))
-        with self._lock:
-            self._size -= removed
+        self._uncount(removed)
         return removed > 0
 
     def evict(self, *, to_bytes: int | None = None) -> EvictionReport:
@@ -396,13 +465,38 @@ class Cache:
                     left += entry.size
             self._end_walk(left)
 
-    def _evict(self, target: int) -> EvictionReport:
-        entries = sorted(self._begin_walk(), key=lambda e: e.mtime)
+    def _evict_if_due(self, *, full: bool = False) -> None:
+        """Look at what is in the root, and evict if it is over the cap, or *full*: if the
+        filesystem has no room, which other files may be taking."""
+        if time.monotonic() < self._next_walk or not self._evicting.acquire(blocking=False):
+            return  # another thread's walk is this one's too
+        try:
+            report = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
+            if report.size_bytes > self.max_bytes or (full and not report.evicted):
+                # What is left is pinned, in use or too young. Another walk before the
+                # young have aged would find the same, once for every put.
+                self._next_walk = time.monotonic() + max(self._grace, 1)
+        finally:
+            self._evicting.release()
+
+    @property
+    def _target(self) -> int:
+        return int(self.max_bytes * self._watermark)
+
+    def _evict(self, target: int, *, over: int = 0, full: bool = False) -> EvictionReport:
+        now = time.time()
+
+        def last_used(entry: _Entry) -> float:
+            # Of an entry from a clock that was ahead nothing is known: it goes first.
+            return 0.0 if entry.mtime > now + _CLOCK_SLACK_SECONDS else entry.mtime
+
+        entries = sorted(self._begin_walk(), key=last_used)
         size = sum(e.size for e in entries)
-        settled = time.time() - self._grace
+        if full:
+            target = min(target, int(size * self._watermark))
         evicted = freed = 0
-        for entry in entries:
-            if size <= target or entry.mtime > settled:
+        for entry in entries if size > over else ():
+            if size <= target or last_used(entry) > now - self._grace:
                 break
             if entry.pinned:
                 continue
@@ -418,17 +512,13 @@ class Cache:
 
     def _begin_walk(self) -> Generator[_Entry]:
         with self._lock:
-            self._put_during_walk = 0
+            self._put_since_walk = 0
         return self._walk()
 
     def _end_walk(self, size: int) -> None:
         with self._lock:
             # A put the walk also saw counts twice until the next one: early, never late.
-            self._size = size + self._put_during_walk
-            if self._size > self.max_bytes:
-                # What is left is pinned, in use or too young. Another walk before the
-                # young have aged would find the same, once for every put.
-                self._next_eviction = time.monotonic() + max(self._grace, 1)
+            self._size = size + self._put_since_walk
 
     def _walk(self) -> Generator[_Entry]:
         """Every entry, removing on the way what dead writers left."""
@@ -457,7 +547,7 @@ class Cache:
                     path=shard / name,
                     tenant=tenant,
                     mtime=info.st_mtime,
-                    size=info.st_size + (sidecar.st_size if sidecar else 0),
+                    size=_disk(info.st_size) + (_disk(sidecar.st_size) if sidecar else 0),
                     pinned=stem + layout.PIN_SUFFIX in files,
                 )
             elif name.endswith(layout.TEMP_SUFFIX):
@@ -478,28 +568,38 @@ class Cache:
             return
         marker = self._version / layout.BOOT_ID_FILE
         try:
-            last = marker.read_text()
-        except (OSError, ValueError):
+            # A marker the crash damaged is one from another boot.
+            last = marker.read_text(errors="replace")
+        except FileNotFoundError:
             last = None
+        except OSError as exc:
+            logger.warning("The boot id could not be read, and is left as it is: %s", exc)
+            return
         if last == boot_id:
             return
         if last is not None:
             newest = 0.0
+            ahead = time.time() + _CLOCK_SLACK_SECONDS
+            dropped: list[_Entry] = []
             last_minute: list[tuple[float, _Entry]] = []
             for entry in sorted(self._walk(), key=lambda e: e.mtime, reverse=True):
                 # No entry was put after its mtime, so the rest were all put earlier still.
                 if entry.mtime < newest - _UNFLUSHED_SECONDS:
                     break
                 created = _created_at(entry)
-                newest = max(newest, created)
-                last_minute.append((created, entry))
-            dropped = [e for created, e in last_minute if created >= newest - _UNFLUSHED_SECONDS]
+                if created > ahead:
+                    dropped.append(entry)  # the clock was wrong: it may have been the last
+                else:
+                    newest = max(newest, created)
+                    last_minute.append((created, entry))
+            dropped += [e for created, e in last_minute if created >= newest - _UNFLUSHED_SECONDS]
             for entry in dropped:
                 _remove(entry.path)
             logger.info("The machine restarted: dropped %d entries put just before", len(dropped))
         temp = self._version / f"{layout.BOOT_ID_FILE}.{secrets.token_hex(8)}{layout.TEMP_SUFFIX}"
         try:
             temp.write_text(boot_id)
+            _set_mode(temp, self._mode & 0o666)
             os.replace(temp, marker)
         except OSError as exc:
             _unlink(temp)
@@ -509,7 +609,8 @@ class Cache:
 
     @property
     def size_bytes(self) -> int:
-        """The entries' and sidecars' size, as this instance knows it."""
+        """The disk that the entries and sidecars take, as this instance knows it: whole
+        blocks of 4 KiB, and other processes' puts since it last looked left out."""
         with self._lock:
             return self._size
 
@@ -541,14 +642,16 @@ class Cache:
         self._count(layout.tenant_prefix(key.tenant), bytes_written=entry_size)
         with self._lock:
             self._size += size
-            self._put_during_walk += size
-            over = self._size > self.max_bytes and time.monotonic() >= self._next_eviction
-        # Another thread's walk will count this put.
-        if over and self._evicting.acquire(blocking=False):
-            try:
-                self._evict(self._target)
-            finally:
-                self._evicting.release()
+            self._put_since_walk += size
+            # A walk counts what other processes put as well.
+            due = self._size > self.max_bytes or self._put_since_walk > self.max_bytes // 10
+        if due:
+            self._evict_if_due()
+
+    def _uncount(self, removed: int) -> None:
+        with self._lock:
+            # What is removed may be another process's, never counted here.
+            self._size = max(0, self._size - removed)
 
     # Finding
 
@@ -579,9 +682,7 @@ class Cache:
 
     def _drop_damaged(self, path: Path) -> None:
         logger.warning("A damaged entry is removed: %s", path)
-        removed = _remove(path)
-        with self._lock:
-            self._size -= removed
+        self._uncount(_remove(path))
 
 
 def _with_suffix(stem: Path, suffix: str) -> Path:
@@ -635,16 +736,12 @@ def _created_at(entry: _Entry) -> float:
     return entry.mtime if sidecar is None else min(sidecar[1], entry.mtime)
 
 
-def _place(temp: Path, path: Path) -> bool:
-    """Rename *temp* onto *path*. ``False`` when another writer's file is there and in use,
-    which Windows does not let be replaced: its bytes are the same."""
+def _set_mode(path: Path, mode: int) -> None:
     try:
-        os.replace(temp, path)
-    except PermissionError:
-        if not path.exists():
-            raise
-        return False
-    return True
+        path.chmod(mode)
+    except OSError as exc:
+        # A filesystem with no modes. The root's own is what keeps others out.
+        logger.debug("%s keeps the mode it was made with: %s", path, exc)
 
 
 def _unlink(path: Path) -> bool:
@@ -657,7 +754,7 @@ def _unlink(path: Path) -> bool:
 
 
 def _remove(path: Path) -> int:
-    """Remove an entry, then its sidecar. The bytes that freed."""
+    """Remove an entry, then its sidecar. The disk that freed."""
     sidecar = _with_suffix(_stem_of(path), layout.SIDECAR_SUFFIX)
     freed = _size_of(path)
     if not _unlink(path):
@@ -668,9 +765,14 @@ def _remove(path: Path) -> int:
 
 def _size_of(path: Path) -> int:
     try:
-        return path.stat().st_size
+        return _disk(path.stat().st_size)
     except OSError:
         return 0
+
+
+def _disk(size: int) -> int:
+    """What a file of *size* bytes takes, in whole blocks."""
+    return max(1, -(-size // _BLOCK)) * _BLOCK
 
 
 def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
@@ -683,3 +785,15 @@ def _subdirectories(path: Path, name: re.Pattern[str]) -> list[Path]:
             ]
     except OSError:
         return []
+
+
+_open_caches: weakref.WeakSet[Cache] = weakref.WeakSet()
+
+
+def _start_in_child() -> None:
+    for cache in list(_open_caches):
+        cache._start()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_start_in_child)

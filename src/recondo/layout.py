@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -67,9 +68,10 @@ def decode_sidecar(data: bytes) -> tuple[int, float] | None:
     """The entry's size and when it was put, or ``None`` for a damaged sidecar."""
     try:
         sidecar = json.loads(data)
-        return int(sidecar["size_bytes"]), float(sidecar["created_at"])
-    except (ValueError, KeyError, TypeError):
+        size, created_at = int(sidecar["size_bytes"]), float(sidecar["created_at"])
+    except (ValueError, KeyError, TypeError, OverflowError):
         return None
+    return (size, created_at) if math.isfinite(created_at) else None
 
 
 def is_whole_stream(head: bytes, tail: bytes, size: int) -> bool:

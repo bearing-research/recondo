@@ -41,6 +41,16 @@ def test_it_is_private(shm: Path):
 
 
 @posix
+def test_the_mode_asked_for_is_the_mode_whatever_the_umask(shm: Path):
+    before = os.umask(0o077)
+    try:
+        root = shared_memory_root("app", max_bytes=1, mode=0o770)
+    finally:
+        os.umask(before)
+    assert root.stat().st_mode & 0o777 == 0o770
+
+
+@posix
 def test_one_open_to_others_is_refused_unless_asked_for(shm: Path):
     (shm / "app").mkdir()
     (shm / "app").chmod(0o750)

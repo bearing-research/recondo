@@ -164,6 +164,20 @@
       "good": true
     },
     {
+      "why": "bytes with a sidecar of no real size",
+      "kind": "bin",
+      "base64": "aGVsbG8=",
+      "sidecar": "{\"size_bytes\": 1e999, \"created_at\": 1}",
+      "good": true
+    },
+    {
+      "why": "bytes with a sidecar of no real time",
+      "kind": "bin",
+      "base64": "aGVsbG8=",
+      "sidecar": "{\"size_bytes\": 4, \"created_at\": 1e999}",
+      "good": true
+    },
+    {
       "why": "no bytes, as put",
       "kind": "bin",
       "base64": "",
