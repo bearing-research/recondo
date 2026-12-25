@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 - unreleased
+## 0.2.0 - 2026-12-24
 
 - Entries are evicted in the order of their last use, not of their put. A hit, or a put of
   an entry that is there, moves the entry's mtime to now, at most once a minute. A root of
