@@ -72,8 +72,8 @@ every entry with the `attrs` it was put with; and `Cache(..., on_evict=report)` 
   there keeps what is there.
 - **An entry appears whole or not at all**, by a rename. A put the disk refuses is logged
   and is a miss later; it does not raise.
-- **It may forget anything.** Entries are evicted oldest first when the root passes
-  `max_bytes`, or when the disk is full. The cap is a soft one: what was put in the last
+- **It may forget anything.** The entries used longest ago are evicted when the root passes
+  `max_bytes`, or when the disk is full. The cap is a soft one: what was used in the last
   few seconds stays, and each process looks at the others' puts only once for every tenth
   of the cap it puts itself. Nothing is fsynced: the first open after the machine went down
   drops what was put in the minute before. (Windows does not say that it went down, so there

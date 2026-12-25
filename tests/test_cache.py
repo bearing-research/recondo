@@ -518,14 +518,123 @@ def test_the_oldest_go_first_down_to_the_watermark(tmp_path: Path, key):
     assert cache.stats().evictions == 5
 
 
+USES = {
+    "get_bytes": lambda cache, key: cache.get_bytes(key),
+    "get_path": lambda cache, key: cache.get_path(key),
+    "get_or_compute": lambda cache, key: cache.get_or_compute(key, lambda: b""),
+    "put_bytes": lambda cache, key: cache.put_bytes(key, b"x"),
+}
+
+
+@pytest.mark.parametrize("use", USES.values(), ids=USES)
+def test_a_used_entry_outlives_a_newer_one(tmp_path: Path, key, use):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name, seconds in (("used", 1000), ("newer", 900)):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), seconds)
+    created = {e.path: e.created_at for e in cache.entries()}
+    use(cache, key("used"))
+    # Another process's eviction: the use is in the root, not in this instance.
+    Cache(cache.root, max_bytes=2**20).evict(to_bytes=SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("newer"))
+    assert [e.created_at for e in cache.entries()] == [created[p] for p in created if p.exists()]
+
+
+def test_asking_whether_an_entry_is_there_is_not_a_use(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name, seconds in (("asked", 1000), ("newer", 900)):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), seconds)
+    assert cache.contains(key("asked"))
+    cache.evict(to_bytes=SMALL)
+    assert not cache.contains(key("asked")) and cache.contains(key("newer"))
+
+
+@pytest.mark.parametrize(
+    ("seconds", "recorded"), [(30, False), (90, True), (-30, False), (-90, False)]
+)
+def test_a_use_is_recorded_once_a_minute(cache: Cache, key, seconds, recorded):
+    """And never moves an mtime to before the put, when the clock was ahead at that."""
+    cache.put_bytes(key("a"), b"x")
+    age(cache, key("a"), seconds)
+    path = cache.get_path(key("a"))
+    assert path is not None
+    assert (abs(time.time() - path.stat().st_mtime) < 10) == recorded
+
+
+def test_a_use_after_a_clock_that_was_ahead_at_the_last_one(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    path = cache.get_path(key("used"))
+    assert path is not None
+    ahead = time.time() + 7200
+    os.utime(path, (ahead, ahead))
+    cache.get_path(key("used"))
+    cache.evict(to_bytes=SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
+
+
+def test_an_entry_used_during_the_walk_stays(tmp_path: Path, key, monkeypatch):
+    """The walk has the mtime from before the use."""
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    walk = Cache._walk
+
+    def then_use(self, *args):
+        yield from walk(self, *args)
+        cache.get_path(key("used"))
+
+    monkeypatch.setattr(Cache, "_walk", then_use)
+    report = cache.evict(to_bytes=0)
+    assert (report.evicted, report.size_bytes) == (1, SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
+
+
+def test_an_entry_used_late_in_a_long_walk_stays(tmp_path: Path, key, monkeypatch):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    path = cache.get_path(key("used"))
+    assert path is not None
+    walk, now = Cache._walk, time.time
+
+    def after_90_seconds(self, *args):
+        monkeypatch.setattr(time, "time", lambda: now() + 90)
+        os.utime(path, (time.time(), time.time()))
+        return walk(self, *args)
+
+    monkeypatch.setattr(Cache, "_walk", after_90_seconds)
+    cache.evict(to_bytes=SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
+
+
+def test_a_use_that_may_not_be_recorded_is_a_hit(cache: Cache, key, monkeypatch):
+    """On an entry that another user owns."""
+    cache.put_bytes(key("a"), b"hello")
+    age(cache, key("a"), 1000)
+
+    def refuse(path):
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "utime", refuse)
+    assert cache.get_bytes(key("a")) == b"hello"
+    assert cache.get_path(key("a")) is not None
+
+
 def test_pinned_and_new_entries_stay(tmp_path: Path, key):
     cache = Cache(tmp_path / "root", max_bytes=2**20)
     for name, seconds in (("pinned", 900), ("old", 800), ("new", 0)):
         cache.put_bytes(key(name), b"x" * 1000)
+        path = cache.get_path(key(name))
+        assert path is not None
+        if name == "pinned":
+            path.with_suffix(".pin").touch()
         age(cache, key(name), seconds)
-    path = cache.get_path(key("pinned"))
-    assert path is not None
-    path.with_suffix(".pin").touch()
     report = cache.evict(to_bytes=0)
     assert (report.evicted, cache.contains(key("old"))) == (1, False)
     assert cache.contains(key("pinned")) and cache.contains(key("new"))
@@ -551,10 +660,11 @@ def test_an_eviction_under_a_reader(tmp_path: Path, key):
 def test_an_entry_in_use_is_passed_over(tmp_path: Path, key, monkeypatch):
     """Windows, when a reader has it open."""
     cache = Cache(tmp_path / "root", max_bytes=2**20)
+    cache.put_bytes(key("0"), b"x" * 1000)
+    busy = cache.get_path(key("0"))
     for i in range(3):
         cache.put_bytes(key(str(i)), b"x" * 1000)
         age(cache, key(str(i)), 1000 - i)
-    busy = cache.get_path(key("0"))
     unlink = Path.unlink
 
     def windows(self, missing_ok=False):
@@ -915,6 +1025,21 @@ def test_a_restart_after_the_clock_was_ahead(tmp_path: Path, key, boot):
     reopened = Cache(root, max_bytes=2**20)
     kept = [n for n in ("ahead", "last", "flushed") if reopened.contains(key(n))]
     assert kept == ["flushed"]
+
+
+def test_a_restart_after_a_clock_that_was_ahead_and_a_use(tmp_path: Path, key, boot, monkeypatch):
+    """Both were put just before it, one of them read after the clock was put right."""
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    for name in ("unread", "read"):
+        cache.put_bytes(key(name), b"hello")
+        age(cache, key(name), -600)
+    assert cache.get_bytes(key("read")) == b"hello"
+    boot("second")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 3600)
+    reopened = Cache(root, max_bytes=2**20)
+    assert not reopened.contains(key("unread")) and not reopened.contains(key("read"))
 
 
 def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot):

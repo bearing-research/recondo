@@ -58,16 +58,16 @@ must produce.
    not damage in the middle of one.
 11. An entry with no sidecar, or a damaged one, is good. A sidecar with no entry is nothing.
 12. An entry's mtime says when it was last used, and orders eviction. A reader may set it
-    to now on a hit, at most once a minute, and ignores a refusal. (This package does not
-    yet: its order is the order of the puts.)
+    to now on a hit, at most once a minute and never earlier than its `created_at`, and
+    ignores a refusal.
 
 ## Removing
 
 13. Eviction removes entries in the order of their mtimes, any that are over a minute in
-    the future first (the clock was wrong), skipping any with a `.pin` file and any put in
-    the last few seconds. Remove the entry, then its sidecar. A file the system will not
-    remove because it is in use is skipped. A `.tmp` file or a lone sidecar over an hour old
-    is a dead writer's, and is removed.
+    the future first (the clock was wrong), skipping any with a `.pin` file and any used in
+    the last few seconds or since it was listed. Remove the entry, then its sidecar. A file
+    the system will not remove because it is in use is skipped. A `.tmp` file or a lone
+    sidecar over an hour old is a dead writer's, and is removed.
 14. On opening a root, compare `boot_id` with the machine's: on Linux
     `/proc/sys/kernel/random/boot_id`, on macOS the sysctl `kern.bootsessionuuid`. If they
     differ, the machine went down since, and its last writes may be lost inside files that
