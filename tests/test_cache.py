@@ -554,12 +554,26 @@ def test_asking_whether_an_entry_is_there_is_not_a_use(tmp_path: Path, key):
     ("seconds", "recorded"), [(30, False), (90, True), (-30, False), (-90, False)]
 )
 def test_a_use_is_recorded_once_a_minute(cache: Cache, key, seconds, recorded):
-    """And never moves an mtime back, when the clock was ahead at the put."""
+    """And never moves an mtime to before the put, when the clock was ahead at that."""
     cache.put_bytes(key("a"), b"x")
     age(cache, key("a"), seconds)
     path = cache.get_path(key("a"))
     assert path is not None
     assert (abs(time.time() - path.stat().st_mtime) < 10) == recorded
+
+
+def test_a_use_after_a_clock_that_was_ahead_at_the_last_one(tmp_path: Path, key):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    path = cache.get_path(key("used"))
+    assert path is not None
+    ahead = time.time() + 7200
+    os.utime(path, (ahead, ahead))
+    cache.get_path(key("used"))
+    cache.evict(to_bytes=SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
 
 
 def test_an_entry_used_during_the_walk_stays(tmp_path: Path, key, monkeypatch):

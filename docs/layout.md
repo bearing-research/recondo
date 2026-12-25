@@ -58,8 +58,8 @@ must produce.
    not damage in the middle of one.
 11. An entry with no sidecar, or a damaged one, is good. A sidecar with no entry is nothing.
 12. An entry's mtime says when it was last used, and orders eviction. A reader may set it
-    to now on a hit, at most once a minute and never to an earlier time, and ignores a
-    refusal.
+    to now on a hit, at most once a minute and never earlier than its `created_at`, and
+    ignores a refusal.
 
 ## Removing
 

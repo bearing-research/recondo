@@ -842,16 +842,23 @@ def _created_at(entry: _Found) -> float:
 def _used_since(entry: _Found) -> bool:
     """Whether a use was recorded since the walk, which on a large root takes seconds."""
     try:
-        return entry.path.stat().st_mtime > entry.mtime
+        return entry.path.stat().st_mtime != entry.mtime
     except OSError:
         return False  # gone, most likely, which its removal finds out
 
 
 def _record_use(path: Path) -> None:
     try:
-        # Never back, where the clock was ahead at the put: what a restart drops counts on an
-        # mtime no earlier than that.
-        if time.time() - path.stat().st_mtime > _USE_RECORDED_SECONDS:
+        now = time.time()
+        behind = now - path.stat().st_mtime
+        if behind > _USE_RECORDED_SECONDS or (
+            # The clock was ahead at the last use, which would have the entry evicted first.
+            # If it was at the put as well, the mtime stays: what a restart drops counts on
+            # one no earlier than that.
+            behind < -_CLOCK_SLACK_SECONDS
+            and (sidecar := _sidecar(path)) is not None
+            and sidecar.created_at <= now
+        ):
             os.utime(path)
     except OSError as exc:
         # Evicted since, or another user's: its order is then that of its put.
