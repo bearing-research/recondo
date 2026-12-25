@@ -594,6 +594,25 @@ def test_an_entry_used_during_the_walk_stays(tmp_path: Path, key, monkeypatch):
     assert cache.contains(key("used")) and not cache.contains(key("other"))
 
 
+def test_an_entry_used_late_in_a_long_walk_stays(tmp_path: Path, key, monkeypatch):
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    path = cache.get_path(key("used"))
+    assert path is not None
+    walk, now = Cache._walk, time.time
+
+    def after_90_seconds(self, *args):
+        monkeypatch.setattr(time, "time", lambda: now() + 90)
+        os.utime(path, (time.time(), time.time()))
+        return walk(self, *args)
+
+    monkeypatch.setattr(Cache, "_walk", after_90_seconds)
+    cache.evict(to_bytes=SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
+
+
 def test_a_use_that_may_not_be_recorded_is_a_hit(cache: Cache, key, monkeypatch):
     """On an entry that another user owns."""
     cache.put_bytes(key("a"), b"hello")

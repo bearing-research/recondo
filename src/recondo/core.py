@@ -154,7 +154,8 @@ class Cache:
     A put that takes the root over *max_bytes* evicts the entries used longest ago until
     *watermark* of it is used, and one the filesystem has no room for makes room for the
     next. A use is a put or a hit, in any process, and is recorded in the entry's mtime at
-    most once a minute; one that may not be, on another user's entry, is served all the same.
+    most once a minute, so two uses closer than that may count in either order; one that may
+    not be recorded, on another user's entry, is served all the same.
     An entry whose last recorded use is within *grace_seconds* stays, since whoever put it may
     be about to read it, so a burst can pass the cap by what it used in that time. Use a lower
     watermark for a root in memory. Each process looks at what the others put once for
@@ -552,13 +553,15 @@ class Cache:
     ) -> tuple[EvictionReport, int]:
         """What this removed, and how many entries went, another process's evictions of what
         this walk listed among them."""
+        listed = list(self._begin_walk())
+        # Not before the walk, or what was used late in a long one looks ahead of the clock.
         now = time.time()
 
         def last_used(entry: _Found) -> float:
             # Of an entry from a clock that was ahead nothing is known: it goes first.
             return 0.0 if entry.mtime > now + _CLOCK_SLACK_SECONDS else entry.mtime
 
-        entries = sorted(self._begin_walk(), key=last_used)
+        entries = sorted(listed, key=last_used)
         size = sum(e.size for e in entries)
         if full:
             target = min(target, int(size * self._watermark))
