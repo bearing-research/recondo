@@ -156,7 +156,7 @@ class Cache:
     A use is a put or a hit, in any process, and is recorded in the entry's mtime at most once
     a minute, so two uses closer than that may count in either order; one that may not be
     recorded, on another user's entry, is served all the same. An entry whose last recorded
-    use is within *grace_seconds* stays, one just put above all, since whoever put it may be
+    use is within *grace_seconds* stays, one just added above all, since whoever put it may be
     about to read it, so a burst can pass the cap by what it put in that time. Use a lower
     watermark for a root in memory. Each process looks at what the others put once for every
     tenth of the cap it puts itself, so each can pass the cap by that much too.
@@ -490,7 +490,7 @@ class Cache:
 
     def evict(self, *, to_bytes: int | None = None) -> EvictionReport:
         """Remove the entries used longest ago until at most *to_bytes* are taken, by default
-        what the watermark leaves. Pinned and just-put entries stay."""
+        what the watermark leaves. Pinned and just-added entries stay."""
         with self._evicting:
             report, _ = self._evict(self._target if to_bytes is None else to_bytes)
         self._report(report)
