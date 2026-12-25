@@ -152,14 +152,14 @@ class Cache:
     open to whom the root is. If it is removed while this is open, puts are misses.
 
     A put that takes the root over *max_bytes* evicts the entries used longest ago until
-    *watermark* of it is used, and one the filesystem has no room for makes room for the
-    next. A use is a put or a hit, in any process, and is recorded in the entry's mtime at
-    most once a minute, so two uses closer than that may count in either order; one that may
-    not be recorded, on another user's entry, is served all the same.
-    An entry whose last recorded use is within *grace_seconds* stays, since whoever put it may
-    be about to read it, so a burst can pass the cap by what it used in that time. Use a lower
-    watermark for a root in memory. Each process looks at what the others put once for
-    every tenth of the cap it puts itself, so each can pass the cap by that much too.
+    *watermark* of it is used, and one the filesystem has no room for makes room for the next.
+    A use is a put or a hit, in any process, and is recorded in the entry's mtime at most once
+    a minute, so two uses closer than that may count in either order; one that may not be
+    recorded, on another user's entry, is served all the same. An entry whose last recorded
+    use is within *grace_seconds* stays, one just put above all, since whoever put it may be
+    about to read it, so a burst can pass the cap by what it put in that time. Use a lower
+    watermark for a root in memory. Each process looks at what the others put once for every
+    tenth of the cap it puts itself, so each can pass the cap by that much too.
 
     *on_evict* is given the report of each eviction here that removed something, in the
     thread whose put or :meth:`evict` it was. That gets what it raises, once the put is done.
@@ -490,7 +490,7 @@ class Cache:
 
     def evict(self, *, to_bytes: int | None = None) -> EvictionReport:
         """Remove the entries used longest ago until at most *to_bytes* are taken, by default
-        what the watermark leaves. Pinned and just-used entries stay."""
+        what the watermark leaves. Pinned and just-put entries stay."""
         with self._evicting:
             report, _ = self._evict(self._target if to_bytes is None else to_bytes)
         self._report(report)
@@ -853,15 +853,13 @@ def _used_since(entry: _Found) -> bool:
 def _record_use(path: Path) -> None:
     try:
         now = time.time()
-        behind = now - path.stat().st_mtime
-        if behind > _USE_RECORDED_SECONDS or (
-            # The clock was ahead at the last use, which would have the entry evicted first.
-            # If it was at the put as well, the mtime stays: what a restart drops counts on
-            # one no earlier than that.
-            behind < -_CLOCK_SLACK_SECONDS
-            and (sidecar := _sidecar(path)) is not None
-            and sidecar.created_at <= now
-        ):
+        # Ahead, if the clock was at the last use, would have the entry evicted first.
+        if abs(now - path.stat().st_mtime) <= _USE_RECORDED_SECONDS:
+            return
+        # What a restart drops goes by when an entry was put. With no sidecar only the mtime
+        # says that, and with one the mtime is never earlier.
+        sidecar = _sidecar(path)
+        if sidecar is not None and sidecar.created_at <= now:
             os.utime(path)
     except OSError as exc:
         # Evicted since, or another user's: its order is then that of its put.
