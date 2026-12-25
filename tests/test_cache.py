@@ -613,6 +613,22 @@ def test_an_entry_used_late_in_a_long_walk_stays(tmp_path: Path, key, monkeypatc
     assert cache.contains(key("used")) and not cache.contains(key("other"))
 
 
+@pytest.mark.parametrize("sidecar", [None, b"{"])
+def test_a_use_with_no_sidecar_to_say_when_the_put_was(cache: Cache, key, sidecar):
+    cache.put_bytes(key("a"), b"hello")
+    age(cache, key("a"), 1000)
+    [path] = cache.root.rglob("*.bin")
+    beside = path.with_suffix(".meta.json")
+    if sidecar is None:
+        beside.unlink()
+    else:
+        beside.write_bytes(sidecar)
+    [before] = cache.entries()
+    assert cache.get_bytes(key("a")) == b"hello"
+    [after] = cache.entries()
+    assert after.created_at == before.created_at < time.time() - 900
+
+
 def test_a_use_that_may_not_be_recorded_is_a_hit(cache: Cache, key, monkeypatch):
     """On an entry that another user owns."""
     cache.put_bytes(key("a"), b"hello")
