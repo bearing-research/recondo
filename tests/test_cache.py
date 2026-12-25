@@ -551,15 +551,33 @@ def test_asking_whether_an_entry_is_there_is_not_a_use(tmp_path: Path, key):
 
 
 @pytest.mark.parametrize(
-    ("seconds", "recorded"), [(30, False), (90, True), (-30, False), (-90, True)]
+    ("seconds", "recorded"), [(30, False), (90, True), (-30, False), (-90, False)]
 )
 def test_a_use_is_recorded_once_a_minute(cache: Cache, key, seconds, recorded):
-    """And an mtime from a clock that was ahead is put right."""
+    """And never moves an mtime back, when the clock was ahead at the put."""
     cache.put_bytes(key("a"), b"x")
     age(cache, key("a"), seconds)
     path = cache.get_path(key("a"))
     assert path is not None
     assert (abs(time.time() - path.stat().st_mtime) < 10) == recorded
+
+
+def test_an_entry_used_during_the_walk_stays(tmp_path: Path, key, monkeypatch):
+    """The walk has the mtime from before the use."""
+    cache = Cache(tmp_path / "root", max_bytes=2**20)
+    for name in ("used", "other"):
+        cache.put_bytes(key(name), b"x")
+        age(cache, key(name), 1000)
+    walk = Cache._walk
+
+    def then_use(self, *args):
+        yield from walk(self, *args)
+        cache.get_path(key("used"))
+
+    monkeypatch.setattr(Cache, "_walk", then_use)
+    report = cache.evict(to_bytes=0)
+    assert (report.evicted, report.size_bytes) == (1, SMALL)
+    assert cache.contains(key("used")) and not cache.contains(key("other"))
 
 
 def test_a_use_that_may_not_be_recorded_is_a_hit(cache: Cache, key, monkeypatch):
@@ -974,6 +992,21 @@ def test_a_restart_after_the_clock_was_ahead(tmp_path: Path, key, boot):
     reopened = Cache(root, max_bytes=2**20)
     kept = [n for n in ("ahead", "last", "flushed") if reopened.contains(key(n))]
     assert kept == ["flushed"]
+
+
+def test_a_restart_after_a_clock_that_was_ahead_and_a_use(tmp_path: Path, key, boot, monkeypatch):
+    """Both were put just before it, one of them read after the clock was put right."""
+    root = tmp_path / "root"
+    cache = Cache(root, max_bytes=2**20)
+    for name in ("unread", "read"):
+        cache.put_bytes(key(name), b"hello")
+        age(cache, key(name), -600)
+    assert cache.get_bytes(key("read")) == b"hello"
+    boot("second")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 3600)
+    reopened = Cache(root, max_bytes=2**20)
+    assert not reopened.contains(key("unread")) and not reopened.contains(key("read"))
 
 
 def test_a_restart_goes_by_the_mtime_without_a_sidecar(tmp_path: Path, key, boot):
