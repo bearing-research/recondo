@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 # A kernel writes a dirty page back within about 30 s; what was put in the last minute
 # before a crash may not have reached the disk.
 _UNFLUSHED_SECONDS = 60
+# How far behind an entry's mtime may be before a use moves it: the order of eviction needs
+# no better, and most hits are then spared the write.
+_USE_RECORDED_SECONDS = 60
 # A temp file this old is a dead writer's.
 _DEAD_TEMP_SECONDS = 3600
 # What a filesystem allots by. The smallest entry takes one of these, and its sidecar
@@ -141,17 +144,19 @@ class _File(io.FileIO):
 
 
 class Cache:
-    """A directory of entries, held to *max_bytes* by evicting the oldest.
+    """A directory of entries, held to *max_bytes* by evicting the least recently used.
 
     Any number of processes may open one *root*. It is made with *mode* if missing, and
     neither its mode nor its owner is changed if not; whoever can write to it decides what
     every reader gets, so share a root only with processes that may. What is put in it is
     open to whom the root is. If it is removed while this is open, puts are misses.
 
-    A put that takes the root over *max_bytes* evicts the entries written first until
+    A put that takes the root over *max_bytes* evicts the entries used longest ago until
     *watermark* of it is used, and one the filesystem has no room for makes room for the
-    next. An entry younger than *grace_seconds* stays, since whoever put it may be about to
-    read it, so a burst can pass the cap by what it wrote in that time. Use a lower
+    next. A use is a put or a hit, in any process, and is recorded in the entry's mtime at
+    most once a minute; one that may not be, on another user's entry, is served all the same.
+    An entry whose last recorded use is within *grace_seconds* stays, since whoever put it may
+    be about to read it, so a burst can pass the cap by what it used in that time. Use a lower
     watermark for a root in memory. Each process looks at what the others put once for
     every tenth of the cap it puts itself, so each can pass the cap by that much too.
 
@@ -235,12 +240,12 @@ class Cache:
         Read it, never write to it. It can be evicted at any moment, so an open that finds
         no file is a miss. A mapping or a descriptor already open stays good.
         """
-        found = self._find(key)
+        found = self._find(key, use=True)
         self._count_read(key, None if found is None else found[1])
         return None if found is None else found[0]
 
     def contains(self, key: Key) -> bool:
-        """Whether the entry is there and whole. Counted neither as a hit nor a miss."""
+        """Whether the entry is there and whole. Neither a hit nor a miss, nor a use."""
         return self._find(key) is not None
 
     def get_or_compute(
@@ -390,7 +395,7 @@ class Cache:
         # Refuses attrs that are not JSON before anything is written.
         layout.encode_sidecar(kind, 0, 0.0, attrs)
         entry = _with_suffix(stem, f".{kind}")
-        if self._find(key) is not None:
+        if self._find(key, use=True) is not None:
             return True
         temp = _with_suffix(stem, f".{secrets.token_hex(8)}{layout.TEMP_SUFFIX}")
         try:
@@ -483,8 +488,8 @@ class Cache:
         return removed > 0
 
     def evict(self, *, to_bytes: int | None = None) -> EvictionReport:
-        """Remove the entries written first until at most *to_bytes* are used, by default
-        what the watermark leaves. Pinned and just-written entries stay."""
+        """Remove the entries used longest ago until at most *to_bytes* are taken, by default
+        what the watermark leaves. Pinned and just-used entries stay."""
         with self._evicting:
             report, _ = self._evict(self._target if to_bytes is None else to_bytes)
         self._report(report)
@@ -531,8 +536,8 @@ class Cache:
         try:
             report, gone = self._evict(self._target, over=0 if full else self.max_bytes, full=full)
             if report.size_bytes > self.max_bytes or (full and not gone):
-                # What is left is pinned, in use or too young. Another walk before the
-                # young have aged would find the same, once for every put.
+                # What is left is pinned, open or used too lately. Another walk before that
+                # has aged would find the same, once for every put.
                 self._next_walk = time.monotonic() + max(self._grace, 1)
         finally:
             self._evicting.release()
@@ -743,14 +748,14 @@ class Cache:
     def _stem(self, key: Key) -> Path:
         return self.root / layout.entry_stem(key.tenant, key.hex())
 
-    def _find(self, key: Key) -> tuple[Path, int] | None:
+    def _find(self, key: Key, *, use: bool = False) -> tuple[Path, int] | None:
         """The entry's file and size, if it is there and whole."""
-        return self._look(key, _check_file)
+        return self._look(key, _check_file, use)
 
     def _read(self, key: Key) -> bytes | None:
-        return self._look(key, _read_whole)
+        return self._look(key, _read_whole, use=True)
 
-    def _look[T](self, key: Key, read: Callable[[Path, str], T | None]) -> T | None:
+    def _look[T](self, key: Key, read: Callable[[Path, str], T | None], use: bool) -> T | None:
         """What *read* makes of the entry's file; its ``None`` is a damaged entry."""
         stem = self._stem(key)
         for kind in layout.KINDS:
@@ -761,6 +766,8 @@ class Cache:
                 # Not there; or unreadable for now (out of descriptors), and kept.
                 continue
             if found is not None:
+                if use:
+                    _record_use(path)
                 return found
             self._drop_damaged(path)
         return None
@@ -830,6 +837,16 @@ def _created_at(entry: _Found) -> float:
     """When *entry* was put. Its mtime can only be later: a reader may move it on a hit."""
     sidecar = _sidecar(entry.path)
     return entry.mtime if sidecar is None else min(sidecar.created_at, entry.mtime)
+
+
+def _record_use(path: Path) -> None:
+    try:
+        # Either way: an mtime ahead of the clock would have the entry evicted first.
+        if abs(time.time() - path.stat().st_mtime) > _USE_RECORDED_SECONDS:
+            os.utime(path)
+    except OSError as exc:
+        # Evicted since, or another user's: its order is then that of its put.
+        logger.debug("The use of %s is not recorded: %s", path, exc)
 
 
 def _set_mode(path: Path, mode: int) -> None:

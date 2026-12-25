@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 - unreleased
+
+- Entries are evicted in the order of their last use, not of their put. A hit, or a put of
+  an entry that is there, moves the entry's mtime to now, at most once a minute. A root of
+  0.1 needs no change, and processes of both versions can share one. `Entry.created_at` is
+  still when the entry was put.
+
 ## 0.1.1 - 2026-12-24
 
 - On a platform that does not say when it went down (Windows), an entry is flushed to the
